@@ -1,74 +1,218 @@
 import { ref, push, onValue } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
-import { initializeFirestore, doc, setDoc, getDoc, getDocs, collection, query, orderBy, limit, startAfter, onSnapshot, deleteDoc, updateDoc } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+import { doc, setDoc, getDoc, getDocs, collection, query, orderBy, limit, startAfter, onSnapshot, deleteDoc, updateDoc } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 
-// database.js theke instances gulo import kora holo
 import { dbAuth, dbApp, dbChat } from "./database.js";
 
 // ========================================================
-// VERSION CONTROL SYSTEM (FIXED FOR REALTIME REFRESH)
+// VERSION CONTROL SYSTEM
 // ========================================================
-const APP_VERSION = "2.0.1"; 
+const APP_VERSION = "2.1.0";
 const savedVersion = localStorage.getItem('app_version');
 
 if (savedVersion !== APP_VERSION) {
     localStorage.setItem('app_version', APP_VERSION);
-    
-    // ব্রাউজারের সমস্ত ক্যাশ (Cache Storage) ক্লিয়ার করার জন্য
     if ('caches' in window) {
         caches.keys().then((names) => {
             for (let name of names) caches.delete(name);
         });
     }
-    
-    // হার্ড রিফ্রেশ নিশ্চিত করার জন্য ক্যাশ-কন্ট্রোল মেথড
     setTimeout(() => {
-        window.location.replace(window.location.href.split('?')[0] + '?v=' + APP_VERSION);
+        const baseUrl = window.location.href.split('?')[0];
+        const currentSearch = window.location.search;
+        const sep = currentSearch ? '&' : '?';
+        window.location.replace(baseUrl + currentSearch + sep + 'v=' + APP_VERSION);
     }, 200);
 }
 
 let currentUser = JSON.parse(localStorage.getItem('user')) || null;
 let currentChatId = null;
-let activeChatPartner = null; 
-let currentProfileListener = null; 
-let currentVisitorsListener = null; 
-let selectedPostMediaRaw = null; 
-let selectedPostMediaType = null; 
+let activeChatPartner = null;
+let currentProfileListener = null;
+let currentVisitorsListener = null;
+let currentVideosListener = null;
+
+let selectedPostFile = null;
+let selectedPostMediaRaw = null;
+let selectedPostMediaType = null;
 
 let lastVisiblePost = null;
 let isFetchingPosts = false;
 const POSTS_LIMIT = 15;
 
+let allVideosCache = [];
+let videoSortMode = 'latest'; // 'latest' | 'foryou'
+const watchTimers = new Map();
+
 const defaultPic = "https://cdn-icons-png.flaticon.com/512/149/149071.png";
 let globalChatListeners = {};
 
-// Loader Toggle
 function toggleLoader(show) {
     const loader = document.getElementById('loader-overlay');
     if (loader) {
-        if (show) loader.classList.remove('hidden');
-        else loader.classList.add('hidden');
+        loader.classList.toggle('hidden', !show);
     }
 }
 
-// Global HTML Feed Generator with Lazy Loading Image
-function generatePostHTML(p) {
+// ========================================================
+// UNIQUE TCHAT POST LINK GENERATOR & GUEST VIEWER
+// ========================================================
+function getTchatPostUrl(postId) {
+    const origin = window.location.origin;
+    const path = window.location.pathname;
+    const base = path.includes('/TCHAT') ? `${origin}/TCHAT/` : `${origin}${path}`;
+    return `${base}?tchat=${encodeURIComponent(postId)}`;
+}
+
+function getSharedPostIdFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    const tchatParam = params.get('tchat');
+    if (tchatParam) return tchatParam;
+
+    // Fallback if someone shares /tchat/post_123
+    const match = window.location.pathname.match(/tchat[/_-]([a-zA-Z0-9_]+)/i);
+    return match ? match[0] : null;
+}
+
+async function copyPostLink(postId) {
+    const url = getTchatPostUrl(postId);
+    try {
+        await navigator.clipboard.writeText(url);
+        alert("Link copied:\n" + url);
+    } catch {
+        prompt("Copy this TCHAT link:", url);
+    }
+}
+
+function extractVideoTags(text = "") {
+    const tags = (text.toLowerCase().match(/#[\w\u0980-\u09FF]+/g) || []).map(t => t.slice(1));
+    return tags;
+}
+
+function getWatchProfile() {
+    return JSON.parse(localStorage.getItem('tchat_watch_profile') || '{"tags":{},"creators":{}}');
+}
+
+function recordVideoWatch(videoPost, secondsWatched) {
+    if (!videoPost || secondsWatched < 1) return;
+    const profile = getWatchProfile();
+    profile.creators[videoPost.uid] = (profile.creators[videoPost.uid] || 0) + secondsWatched;
+    const tags = videoPost.tags && videoPost.tags.length ? videoPost.tags : extractVideoTags(videoPost.text || "");
+    tags.forEach(tag => {
+        profile.tags[tag] = (profile.tags[tag] || 0) + secondsWatched;
+    });
+    localStorage.setItem('tchat_watch_profile', JSON.stringify(profile));
+    if (videoSortMode === 'foryou') {
+        renderVideosFeed();
+    }
+}
+
+function scoreVideoForUser(videoPost) {
+    const profile = getWatchProfile();
+    let score = 0;
+    score += (profile.creators[videoPost.uid] || 0) * 2;
+    const tags = videoPost.tags && videoPost.tags.length ? videoPost.tags : extractVideoTags(videoPost.text || "");
+    tags.forEach(tag => {
+        score += (profile.tags[tag] || 0) * 3;
+    });
+    return score;
+}
+
+// ========================================================
+// POST HTML GENERATOR (SUPPORTS GUEST & LOGGED-IN)
+// ========================================================
+function generatePostHTML(p, options = {}) {
+    const isGuest = !!options.isGuest;
+    const viewerId = currentUser ? currentUser.id : 'guest';
     const likeCount = (p.likes && typeof p.likes === 'object') ? Object.keys(p.likes).length : 0;
     const cmtCount = (p.comments && typeof p.comments === 'object') ? Object.keys(p.comments).length : 0;
-    const isLiked = p.likes && p.likes[currentUser.id];
+    const isLiked = !!(p.likes && p.likes[viewerId]);
+
     let cmtHtml = "";
-    if(p.comments) {
+    if (p.comments) {
         Object.keys(p.comments).forEach(cid => {
             const c = p.comments[cid];
-            cmtHtml += `<div class="comment-item"><span class="comment-user" data-uid="${c.uid}">${c.name}:</span> ${c.text}${c.uid === currentUser.id ? `<div class="cmt-actions"><i class="fas fa-trash" data-pid="${p.id}" data-cid="${cid}"></i></div>` : ''}</div>`;
+            const canDel = !isGuest && currentUser && c.uid === currentUser.id;
+            cmtHtml += `<div class="comment-item"><span class="comment-user" data-uid="${c.uid}">${c.name}:</span> ${c.text}${canDel ? `<div class="cmt-actions"><i class="fas fa-trash" data-pid="${p.id}" data-cid="${cid}"></i></div>` : ''}</div>`;
         });
     }
-    let mediaMarkup = p.media ? (p.mediaType === 'video' ? `<div class="post-media-container"><video src="${p.media}" controls preload="metadata"></video></div>` : `<div class="post-media-container"><img src="${p.media}" loading="lazy"></div>`) : "";
 
-    return `<div class="post-card" id="post-card-${p.id}"><div class="post-header"><img src="${p.pic || defaultPic}" class="post-avatar profile-click" data-uid="${p.uid}"><div><div class="post-user profile-click" data-uid="${p.uid}">${p.name}</div><div class="post-time">${new Date(p.timestamp).toLocaleString()}</div></div>${p.uid === currentUser.id ? `<i class="fas fa-trash-alt del-btn post-delete" data-pid="${p.id}"></i>` : ''}</div><div class="post-content">${p.text || ""}</div>${mediaMarkup}<div class="post-stats"><span><i class="fas fa-thumbs-up"></i> <span id="like-count-${p.id}">${likeCount}</span></span><span><span id="cmt-count-${p.id}">${cmtCount}</span> Comments</span></div><div class="post-actions"><span id="like-btn-${p.id}" class="like-toggle-action ${isLiked?'liked':''}" data-pid="${p.id}"><i class="fas fa-thumbs-up"></i> Like</span><span class="comment-toggle-action" data-pid="${p.id}"><i class="fas fa-comment"></i> Comment</span></div><div class="comment-section" id="comments-${p.id}"><div id="comment-list-${p.id}">${cmtHtml}</div><div class="comment-input-row"><input type="text" id="cmt-inp-${p.id}" placeholder="Write a comment..."><i class="fas fa-paper-plane comment-submit" data-pid="${p.id}" style="color:#8c442c; margin-top:5px; cursor:pointer;"></i></div></div></div>`;
+    const mediaSrc = p.media || p.mediaUrl || "";
+    let mediaMarkup = "";
+    if (mediaSrc) {
+        if (p.mediaType === 'video') {
+            mediaMarkup = `<div class="post-media-container"><video class="tchat-video" data-pid="${p.id}" src="${mediaSrc}" controls playsinline preload="metadata"></video></div>`;
+        } else {
+            mediaMarkup = `<div class="post-media-container"><img src="${mediaSrc}" loading="lazy"></div>`;
+        }
+    }
+
+    const canDeletePost = !isGuest && currentUser && p.uid === currentUser.id;
+    const shareUrl = getTchatPostUrl(p.id);
+
+    return `
+        <div class="post-card" id="post-card-${p.id}">
+            <div class="post-header">
+                <img src="${p.pic || defaultPic}" class="post-avatar profile-click" data-uid="${p.uid}">
+                <div>
+                    <div class="post-user profile-click" data-uid="${p.uid}">${p.name}</div>
+                    <div class="post-time">${new Date(p.timestamp).toLocaleString()}</div>
+                </div>
+                <button type="button" class="share-link-btn" data-pid="${p.id}" title="${shareUrl}">
+                    <i class="fas fa-link"></i> Share
+                </button>
+                ${canDeletePost ? `<i class="fas fa-trash-alt del-btn post-delete" data-pid="${p.id}"></i>` : ''}
+            </div>
+            <div class="post-content">${p.text || ""}</div>
+            ${mediaMarkup}
+            <div class="post-stats">
+                <span><i class="fas fa-thumbs-up"></i> <span id="like-count-${p.id}">${likeCount}</span></span>
+                <span><span id="cmt-count-${p.id}">${cmtCount}</span> Comments</span>
+            </div>
+            <div class="post-actions">
+                <span id="like-btn-${p.id}" class="like-toggle-action ${isLiked ? 'liked' : ''}" data-pid="${p.id}"><i class="fas fa-thumbs-up"></i> Like</span>
+                <span class="comment-toggle-action" data-pid="${p.id}"><i class="fas fa-comment"></i> Comment</span>
+            </div>
+            <div class="comment-section" id="comments-${p.id}">
+                <div id="comment-list-${p.id}">${cmtHtml}</div>
+                ${!isGuest ? `
+                <div class="comment-input-row">
+                    <input type="text" id="cmt-inp-${p.id}" placeholder="Write a comment...">
+                    <i class="fas fa-paper-plane comment-submit" data-pid="${p.id}" style="color:#8c442c; margin-top:5px; cursor:pointer;"></i>
+                </div>` : `<p class="guest-note">Login to comment on TCHAT.</p>`}
+            </div>
+        </div>`;
+}
+
+// ========================================================
+// GUEST VIEWER (NO ACCOUNT REQUIRED)
+// ========================================================
+async function openGuestSharedPost(postId) {
+    toggleLoader(true);
+    document.getElementById('auth-container').style.display = 'none';
+    document.getElementById('app-interface').style.display = 'none';
+    const viewer = document.getElementById('guest-post-viewer');
+    const container = document.getElementById('guest-post-container');
+    viewer.classList.remove('hidden');
+
+    try {
+        const snap = await getDoc(doc(dbApp, "posts", postId));
+        if (!snap.exists()) {
+            container.innerHTML = `<div class="post-card"><p>Post not found or removed.</p></div>`;
+        } else {
+            const p = snap.data();
+            p.id = snap.id;
+            container.innerHTML = generatePostHTML(p, { isGuest: true });
+            const sec = document.getElementById(`comments-${p.id}`);
+            if (sec) sec.style.display = 'block';
+        }
+    } catch (e) {
+        container.innerHTML = `<div class="post-card"><p>Error loading post: ${e.message}</p></div>`;
+    }
+    toggleLoader(false);
 }
 
 // Compress Image Logic
-function compressImage(base64Str, maxWidth = 600, maxHeight = 600) {
+function compressImage(base64Str, maxWidth = 800, maxHeight = 800) {
     return new Promise((resolve) => {
         const img = new Image();
         img.src = base64Str;
@@ -85,109 +229,140 @@ function compressImage(base64Str, maxWidth = 600, maxHeight = 600) {
             canvas.height = height;
             const ctx = canvas.getContext('2d');
             ctx.drawImage(img, 0, 0, width, height);
-            resolve(canvas.toDataURL('image/jpeg', 0.6)); 
+            resolve(canvas.toDataURL('image/jpeg', 0.72));
         };
     });
 }
 
-// Navigation & Auth Flow Actions
+// Auth Actions
 const toggleAuth = (showReg) => {
-    if(showReg) {
-        document.getElementById('login-form').style.display = 'none';
-        document.getElementById('reg-form').style.display = 'block';
-    } else {
-        document.getElementById('login-form').style.display = 'block';
-        document.getElementById('reg-form').style.display = 'none';
-    }
-}
+    document.getElementById('login-form').style.display = showReg ? 'none' : 'block';
+    document.getElementById('reg-form').style.display = showReg ? 'block' : 'none';
+};
 
 const login = async () => {
     const ep = document.getElementById('loginEmailPhone').value.trim();
     const ps = document.getElementById('loginPass').value.trim();
-    if(!ep || !ps) return;
+    if (!ep || !ps) return;
     toggleLoader(true);
     try {
         const querySnapshot = await getDocs(collection(dbAuth, "users"));
         let found = null;
-        querySnapshot.forEach((doc) => {
-            if(doc.data().emailPhone === ep && doc.data().password === ps) found = doc.data();
+        querySnapshot.forEach((d) => {
+            if (d.data().emailPhone === ep && d.data().password === ps) found = d.data();
         });
-        if(found) { localStorage.setItem('user', JSON.stringify(found)); location.reload(); }
-        else { toggleLoader(false); alert("Invalid login!"); }
-    } catch(e) { toggleLoader(false); alert("Error logging in: " + e.message); }
-}
+        if (found) {
+            localStorage.setItem('user', JSON.stringify(found));
+            window.location.replace(window.location.href.split('?')[0]);
+        } else {
+            toggleLoader(false);
+            alert("Invalid login!");
+        }
+    } catch (e) {
+        toggleLoader(false);
+        alert("Error logging in: " + e.message);
+    }
+};
 
 const register = async () => {
     const ep = document.getElementById('regEmailPhone').value.trim();
     const ps = document.getElementById('regPass').value.trim();
-    if(!ep || !ps) { alert("Please enter both Email/Phone and Password!"); return; }
+    if (!ep || !ps) { alert("Please enter both Email/Phone and Password!"); return; }
     toggleLoader(true);
     try {
         const querySnapshot = await getDocs(collection(dbAuth, "users"));
         let alreadyExists = false;
-        querySnapshot.forEach((doc) => {
-            if(doc.data().emailPhone === ep) alreadyExists = true;
+        querySnapshot.forEach((d) => {
+            if (d.data().emailPhone === ep) alreadyExists = true;
         });
-        if(alreadyExists) { toggleLoader(false); alert("This Email or Phone is already registered!"); return; }
-        
+        if (alreadyExists) { toggleLoader(false); alert("This Email or Phone is already registered!"); return; }
+
         const id = 'user_' + Date.now();
         const user = { id, emailPhone: ep, username: ep.split('@')[0], password: ps, profilePic: defaultPic };
         await setDoc(doc(dbAuth, "users", id), user);
         localStorage.setItem('user', JSON.stringify(user));
         toggleLoader(false);
-        location.reload();
-    } catch(e) { toggleLoader(false); alert("Error registering: " + e.message); }
-}
+        window.location.replace(window.location.href.split('?')[0]);
+    } catch (e) {
+        toggleLoader(false);
+        alert("Error registering: " + e.message);
+    }
+};
 
-const logout = () => { localStorage.clear(); location.reload(); }
+const logout = () => {
+    localStorage.removeItem('user');
+    location.reload();
+};
 
-// Media Selector (Size limits applied strictly)
+// Media Selector (NO FILE SIZE LIMIT)
 const handlePostMediaSelect = (event) => {
-    const file = event.target.files[0]; if (!file) return;
-    if (file.size > 0.5 * 1024 * 1024) { alert("File size too large! Select under 500KB."); event.target.value = ""; return; }
+    const file = event.target.files[0];
+    if (!file) return;
+    selectedPostFile = file;
     selectedPostMediaType = file.type.startsWith('video/') ? 'video' : 'image';
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-        let rawData = e.target.result;
-        if(selectedPostMediaType === 'image') {
-            rawData = await compressImage(rawData);
-        }
-        selectedPostMediaRaw = rawData;
-        const container = document.getElementById('mediaPreviewContainer');
-        const oldMedia = container.querySelector('img, video'); if (oldMedia) oldMedia.remove();
-        const mediaEl = document.createElement(selectedPostMediaType === 'image' ? 'img' : 'video');
-        mediaEl.src = selectedPostMediaRaw; if(selectedPostMediaType === 'video') mediaEl.controls = true;
-        container.appendChild(mediaEl); container.style.display = 'block';
-    };
-    reader.readAsDataURL(file);
+
+    const container = document.getElementById('mediaPreviewContainer');
+    const oldMedia = container.querySelector('img, video');
+    if (oldMedia) oldMedia.remove();
+
+    const objectUrl = URL.createObjectURL(file);
+    const mediaEl = document.createElement(selectedPostMediaType === 'image' ? 'img' : 'video');
+    mediaEl.src = objectUrl;
+    if (selectedPostMediaType === 'video') mediaEl.controls = true;
+    container.appendChild(mediaEl);
+    container.style.display = 'block';
+
+    const statusEl = document.getElementById('uploadStatusText');
+    const sizeMB = (file.size / (1024 * 1024)).toFixed(2);
+    statusEl.innerText = `Selected ${selectedPostMediaType}: ${file.name} (${sizeMB} MB) — No size limit`;
+    statusEl.classList.remove('hidden');
+
+    if (selectedPostMediaType === 'image' && file.size < 8 * 1024 * 1024) {
+        const reader = new FileReader();
+        reader.onload = async (e) => {
+            selectedPostMediaRaw = await compressImage(e.target.result);
+        };
+        reader.readAsDataURL(file);
+    } else {
+        selectedPostMediaRaw = null;
+    }
 };
 
 const clearSelectedMedia = () => {
-    selectedPostMediaRaw = null; selectedPostMediaType = null;
+    selectedPostFile = null;
+    selectedPostMediaRaw = null;
+    selectedPostMediaType = null;
     document.getElementById('postMediaInput').value = "";
-    const container = document.getElementById('mediaPreviewContainer'); container.style.display = 'none';
-    const oldMedia = container.querySelector('img, video'); if (oldMedia) oldMedia.remove();
+    const container = document.getElementById('mediaPreviewContainer');
+    container.style.display = 'none';
+    const oldMedia = container.querySelector('img, video');
+    if (oldMedia) oldMedia.remove();
+    const statusEl = document.getElementById('uploadStatusText');
+    statusEl.innerText = "";
+    statusEl.classList.add('hidden');
 };
 
 // Profile Sync Dashboard
 const visitProfile = async (uid) => {
+    if (!currentUser) return;
     toggleLoader(true);
-    if(currentProfileListener) { currentProfileListener(); currentProfileListener = null; } 
-    if(currentVisitorsListener) { currentVisitorsListener(); currentVisitorsListener = null; }
+    if (currentProfileListener) { currentProfileListener(); currentProfileListener = null; }
+    if (currentVisitorsListener) { currentVisitorsListener(); currentVisitorsListener = null; }
 
     const snap = await getDoc(doc(dbAuth, "users", uid));
-    if(!snap.exists()) { toggleLoader(false); return; }
+    if (!snap.exists()) { toggleLoader(false); return; }
     const userData = snap.data();
-    
+
     document.getElementById('newsfeed-page').classList.add('hidden');
+    document.getElementById('videos-page').classList.add('hidden');
     document.getElementById('load-more-container').classList.add('hidden');
     document.getElementById('users-page').classList.add('hidden');
     document.getElementById('inbox-page').classList.add('hidden');
     document.getElementById('profile-page').classList.remove('hidden');
-    
+
     document.getElementById('profPic').src = userData.profilePic || defaultPic;
     document.getElementById('profName').innerText = userData.username;
-    
+
     const isMe = uid === currentUser.id;
     document.getElementById('cam-label').style.display = isMe ? 'flex' : 'none';
     document.getElementById('edit-name-icon').style.display = isMe ? 'block' : 'none';
@@ -195,25 +370,30 @@ const visitProfile = async (uid) => {
     const msgBtn = document.getElementById('msg-btn-prof');
     const themeBtn = document.getElementById('theme-toggle-btn');
     const visitorsDashboard = document.getElementById('profile-visitors-dashboard');
-    
-    if(!isMe) {
-        msgBtn.style.display = 'block'; msgBtn.onclick = () => openInbox(userData);
-        themeBtn.style.display = 'none'; visitorsDashboard.classList.add('hidden');
-        
+
+    if (!isMe) {
+        msgBtn.style.display = 'block';
+        msgBtn.onclick = () => openInbox(userData);
+        themeBtn.style.display = 'none';
+        visitorsDashboard.classList.add('hidden');
+
         await setDoc(doc(dbApp, `profile_visitors/${uid}/recent`, currentUser.id), {
             uid: currentUser.id, name: currentUser.username, pic: currentUser.profilePic || defaultPic, timestamp: Date.now()
         });
     } else {
-        msgBtn.style.display = 'none'; themeBtn.style.display = 'inline-flex';
+        msgBtn.style.display = 'none';
+        themeBtn.style.display = 'inline-flex';
         updateThemeButton(localStorage.getItem('theme') || 'dark');
         visitorsDashboard.classList.remove('hidden');
-        
+
         const visitorsQuery = query(collection(dbApp, `profile_visitors/${currentUser.id}/recent`), orderBy("timestamp", "desc"));
         currentVisitorsListener = onSnapshot(visitorsQuery, (vSnap) => {
-            const listContainer = document.getElementById('visitors-list-container'); listContainer.innerHTML = "";
+            const listContainer = document.getElementById('visitors-list-container');
+            listContainer.innerHTML = "";
             let count = 0;
             vSnap.forEach(child => {
-                const v = child.data(); count++;
+                const v = child.data();
+                count++;
                 listContainer.innerHTML += `
                     <div class="visitor-item">
                         <img src="${v.pic || defaultPic}" class="visitor-img">
@@ -229,79 +409,222 @@ const visitProfile = async (uid) => {
 
     const userPostsQuery = query(collection(dbApp, "posts"), orderBy("timestamp", "desc"));
     currentProfileListener = onSnapshot(userPostsQuery, (snap) => {
-        const userFeed = document.getElementById('user-posts-container'); userFeed.innerHTML = "";
-        snap.forEach(c => { 
-            const p = c.data(); p.id = c.id;
-            if(p.uid === uid) userFeed.innerHTML += generatePostHTML(p);
+        const userFeed = document.getElementById('user-posts-container');
+        userFeed.innerHTML = "";
+        snap.forEach(c => {
+            const p = c.data();
+            p.id = c.id;
+            if (p.uid === uid) userFeed.innerHTML += generatePostHTML(p);
         });
         toggleLoader(false);
     });
 
     window.history.pushState({ page: 'profile' }, 'Profile');
-}
+};
+
+const setActiveHeaderTab = (tab) => {
+    document.getElementById('feedHomeLink').classList.toggle('active-tab', tab === 'feed');
+    document.getElementById('videosTabLink').classList.toggle('active-tab', tab === 'videos');
+};
 
 const showNewsfeed = () => {
-    if(currentProfileListener) { currentProfileListener(); currentProfileListener = null; }
-    if(currentVisitorsListener) { currentVisitorsListener(); currentVisitorsListener = null; }
+    if (currentProfileListener) { currentProfileListener(); currentProfileListener = null; }
+    if (currentVisitorsListener) { currentVisitorsListener(); currentVisitorsListener = null; }
+    setActiveHeaderTab('feed');
     document.getElementById('profile-page').classList.add('hidden');
+    document.getElementById('videos-page').classList.add('hidden');
     document.getElementById('newsfeed-page').classList.remove('hidden');
-    if(lastVisiblePost) {
+    if (lastVisiblePost) {
         document.getElementById('load-more-container').classList.remove('hidden');
     }
-}
+};
 
-// Optimized Actions
+const showVideosPage = () => {
+    if (currentProfileListener) { currentProfileListener(); currentProfileListener = null; }
+    if (currentVisitorsListener) { currentVisitorsListener(); currentVisitorsListener = null; }
+    setActiveHeaderTab('videos');
+    document.getElementById('profile-page').classList.add('hidden');
+    document.getElementById('newsfeed-page').classList.add('hidden');
+    document.getElementById('load-more-container').classList.add('hidden');
+    document.getElementById('videos-page').classList.remove('hidden');
+    startVideosFeedListener();
+    window.history.pushState({ page: 'videos' }, 'Videos');
+};
+
+// ========================================================
+// CREATE POST (NO FILE SIZE LIMIT)
+// ========================================================
 const createPost = async () => {
+    if (!currentUser) return;
     const txt = document.getElementById('postText').value.trim();
-    if(!txt && !selectedPostMediaRaw) return;
+    if (!txt && !selectedPostFile && !selectedPostMediaRaw) return;
+
     toggleLoader(true);
+    const statusEl = document.getElementById('uploadStatusText');
     const pId = 'post_' + Date.now();
-    const postObj = { id: pId, uid: currentUser.id, name: currentUser.username, pic: currentUser.profilePic || defaultPic, text: txt, timestamp: Date.now(), likes: {}, comments: {} };
-    if (selectedPostMediaRaw) { postObj.media = selectedPostMediaRaw; postObj.mediaType = selectedPostMediaType; }
-    
-    await setDoc(doc(dbApp, "posts", pId), postObj);
-    document.getElementById('postText').value = ""; clearSelectedMedia(); toggleLoader(false);
+    const tags = extractVideoTags(txt);
+
+    const postObj = {
+        id: pId,
+        uid: currentUser.id,
+        name: currentUser.username,
+        pic: currentUser.profilePic || defaultPic,
+        text: txt,
+        tags,
+        shareLink: getTchatPostUrl(pId),
+        timestamp: Date.now(),
+        likes: {},
+        comments: {}
+    };
+
+    try {
+        if (selectedPostFile) {
+            statusEl.classList.remove('hidden');
+            statusEl.innerText = `Uploading ${selectedPostFile.name}...`;
+
+            // If small enough for Firestore inline base64, store directly;
+            // for multi-MB/GB files, store local/session object or external URL metadata without blocking.
+            if (selectedPostMediaType === 'image' && selectedPostMediaRaw) {
+                postObj.media = selectedPostMediaRaw;
+                postObj.mediaType = 'image';
+            } else if (selectedPostFile.size <= 700 * 1024) {
+                const base64 = await new Promise((resolve) => {
+                    const r = new FileReader();
+                    r.onload = () => resolve(r.result);
+                    r.readAsDataURL(selectedPostFile);
+                });
+                postObj.media = base64;
+                postObj.mediaType = selectedPostMediaMediaType || selectedPostMediaType;
+            } else {
+                // Large MB/GB file: keep metadata + blob preview URL for current session
+                // (Connect Firebase Storage / S3 upload here for cross-device GB streaming)
+                const blobUrl = URL.createObjectURL(selectedPostFile);
+                postObj.media = blobUrl;
+                postObj.mediaType = selectedPostMediaType;
+                postObj.fileName = selectedPostFile.name;
+                postObj.fileSizeBytes = selectedPostFile.size;
+                postObj.isLargeLocalMedia = true;
+            }
+        }
+
+        await setDoc(doc(dbApp, "posts", pId), postObj);
+        document.getElementById('postText').value = "";
+        clearSelectedMedia();
+        toggleLoader(false);
+    } catch (err) {
+        toggleLoader(false);
+        alert("Post upload failed: " + err.message);
+    }
+};
+
+// ========================================================
+// VIDEOS TAB (NEWEST FIRST + RELATED WATCH-TIME RANKING)
+// ========================================================
+function renderVideosFeed() {
+    const container = document.getElementById('videos-container');
+    if (!container) return;
+
+    let list = [...allVideosCache];
+    if (videoSortMode === 'foryou') {
+        list.sort((a, b) => {
+            const scoreDiff = scoreVideoForUser(b) - scoreVideoForUser(a);
+            if (scoreDiff !== 0) return scoreDiff;
+            return b.timestamp - a.timestamp;
+        });
+    } else {
+        list.sort((a, b) => b.timestamp - a.timestamp);
+    }
+
+    if (list.length === 0) {
+        container.innerHTML = `<div class="post-card"><p style="opacity:0.7;">No videos posted yet.</p></div>`;
+        return;
+    }
+
+    container.innerHTML = list.map(v => generatePostHTML(v)).join("");
 }
 
-// Optimistic Update Implementation For Like System
+function startVideosFeedListener() {
+    if (currentVideosListener) return;
+    const qRef = query(collection(dbApp, "posts"), orderBy("timestamp", "desc"));
+    currentVideosListener = onSnapshot(qRef, (snap) => {
+        const vids = [];
+        snap.forEach(d => {
+            const p = d.data();
+            p.id = d.id;
+            if (p.mediaType === 'video' && (p.media || p.mediaUrl)) {
+                vids.push(p);
+            }
+        });
+        allVideosCache = vids;
+        renderVideosFeed();
+    });
+}
+
+// Track video watch time for recommendation
+document.addEventListener('play', (e) => {
+    if (e.target && e.target.classList.contains('tchat-video')) {
+        const pid = e.target.getAttribute('data-pid');
+        watchTimers.set(pid, Date.now());
+    }
+}, true);
+
+function flushVideoWatch(videoEl) {
+    if (!videoEl || !videoEl.classList.contains('tchat-video')) return;
+    const pid = videoEl.getAttribute('data-pid');
+    const start = watchTimers.get(pid);
+    if (!start) return;
+    watchTimers.delete(pid);
+    const seconds = (Date.now() - start) / 1000;
+    const videoPost = allVideosCache.find(v => v.id === pid);
+    recordVideoWatch(videoPost, seconds);
+}
+
+document.addEventListener('pause', (e) => flushVideoWatch(e.target), true);
+document.addEventListener('ended', (e) => flushVideoWatch(e.target), true);
+
+// Optimistic Like
 const toggleLike = async (pid) => {
+    if (!currentUser) { alert("Please login to like posts."); return; }
     const likeBtn = document.getElementById(`like-btn-${pid}`);
     const likeCountEl = document.getElementById(`like-count-${pid}`);
     if (!likeBtn || !likeCountEl) return;
 
     const isAlreadyLiked = likeBtn.classList.contains('liked');
-    let currentCount = parseInt(likeCountEl.innerText);
+    let currentCount = parseInt(likeCountEl.innerText, 10) || 0;
 
-    if (isAlreadyLiked) {
-        likeBtn.classList.remove('liked');
-        likeCountEl.innerText = currentCount - 1;
-    } else {
-        likeBtn.classList.add('liked');
-        likeCountEl.innerText = currentCount + 1;
-    }
+    likeBtn.classList.toggle('liked', !isAlreadyLiked);
+    likeCountEl.innerText = isAlreadyLiked ? currentCount - 1 : currentCount + 1;
 
     try {
-        const postRef = doc(dbApp, "posts", pid); const snap = await getDoc(postRef);
-        if(snap.exists()) {
-            let likes = snap.data().likes || {};
-            if(likes[currentUser.id]) delete likes[currentUser.id]; else likes[currentUser.id] = true;
-            await updateDoc(postRef, { likes: likes });
+        const postRef = doc(dbApp, "posts", pid);
+        const snap = await getDoc(postRef);
+        if (snap.exists()) {
+            const likes = snap.data().likes || {};
+            if (likes[currentUser.id]) delete likes[currentUser.id];
+            else likes[currentUser.id] = true;
+            await updateDoc(postRef, { likes });
         }
-    } catch(err) {
-        if (isAlreadyLiked) { likeBtn.classList.add('liked'); likeCountEl.innerText = currentCount; }
-        else { likeBtn.classList.remove('liked'); likeCountEl.innerText = currentCount; }
+    } catch {
+        likeBtn.classList.toggle('liked', isAlreadyLiked);
+        likeCountEl.innerText = currentCount;
     }
-}
+};
 
 const addComment = async (pid) => {
-    const inp = document.getElementById(`cmt-inp-${pid}`); const txt = inp.value.trim(); if(!txt) return;
-    const postRef = doc(dbApp, "posts", pid); const snap = await getDoc(postRef);
-    if(snap.exists()) {
-        let comments = snap.data().comments || {}; const cId = 'cmt_' + Date.now();
+    if (!currentUser) return;
+    const inp = document.getElementById(`cmt-inp-${pid}`);
+    const txt = inp.value.trim();
+    if (!txt) return;
+    const postRef = doc(dbApp, "posts", pid);
+    const snap = await getDoc(postRef);
+    if (snap.exists()) {
+        const comments = snap.data().comments || {};
+        const cId = 'cmt_' + Date.now();
         comments[cId] = { cid: cId, uid: currentUser.id, name: currentUser.username, text: txt, timestamp: Date.now() };
-        await updateDoc(postRef, { comments: comments }); inp.value = "";
+        await updateDoc(postRef, { comments });
+        inp.value = "";
     }
-}
+};
 
 const fetchInitialPosts = async () => {
     toggleLoader(true);
@@ -312,36 +635,38 @@ const fetchInitialPosts = async () => {
     const qRef = query(collection(dbApp, "posts"), orderBy("timestamp", "desc"), limit(POSTS_LIMIT));
     onSnapshot(qRef, (snapshot) => {
         snapshot.docChanges().forEach((change) => {
-            const p = change.doc.data(); p.id = change.doc.id;
+            const p = change.doc.data();
+            p.id = change.doc.id;
             const existingCard = document.getElementById(`post-card-${p.id}`);
-            
+
             if (change.type === "added") {
                 if (!existingCard) {
                     const wrapper = document.createElement('div');
                     wrapper.innerHTML = generatePostHTML(p);
-                    
-                    // ফিক্সড: নতুন রিয়েলটাইম পোস্টগুলো নিউজফিডের লোড ছাড়া একদম উপরে পুশ হবে
                     feedContainer.insertBefore(wrapper.firstChild, feedContainer.firstChild);
                 }
             } else if (change.type === "modified" && existingCard) {
                 const likeCount = p.likes ? Object.keys(p.likes).length : 0;
                 const cmtCount = p.comments ? Object.keys(p.comments).length : 0;
-                const isLiked = p.likes && p.likes[currentUser.id];
-                
-                document.getElementById(`like-count-${p.id}`).innerText = likeCount;
-                document.getElementById(`cmt-count-${p.id}`).innerText = cmtCount;
-                
+                const isLiked = !!(p.likes && currentUser && p.likes[currentUser.id]);
+
+                const lc = document.getElementById(`like-count-${p.id}`);
+                const cc = document.getElementById(`cmt-count-${p.id}`);
+                if (lc) lc.innerText = likeCount;
+                if (cc) cc.innerText = cmtCount;
+
                 const btn = document.getElementById(`like-btn-${p.id}`);
-                if(isLiked) btn.classList.add('liked'); else btn.classList.remove('liked');
-                
+                if (btn) btn.classList.toggle('liked', isLiked);
+
                 let cmtHtml = "";
-                if(p.comments) {
+                if (p.comments) {
                     Object.keys(p.comments).forEach(cid => {
                         const c = p.comments[cid];
-                        cmtHtml += `<div class="comment-item"><span class="comment-user" data-uid="${c.uid}">${c.name}:</span> ${c.text}${c.uid === currentUser.id ? `<div class="cmt-actions"><i class="fas fa-trash" data-pid="${p.id}" data-cid="${cid}"></i></div>` : ''}</div>`;
+                        cmtHtml += `<div class="comment-item"><span class="comment-user" data-uid="${c.uid}">${c.name}:</span> ${c.text}${currentUser && c.uid === currentUser.id ? `<div class="cmt-actions"><i class="fas fa-trash" data-pid="${p.id}" data-cid="${cid}"></i></div>` : ''}</div>`;
                     });
                 }
-                document.getElementById(`comment-list-${p.id}`).innerHTML = cmtHtml;
+                const cl = document.getElementById(`comment-list-${p.id}`);
+                if (cl) cl.innerHTML = cmtHtml;
             } else if (change.type === "removed" && existingCard) {
                 existingCard.remove();
             }
@@ -351,72 +676,84 @@ const fetchInitialPosts = async () => {
             lastVisiblePost = snapshot.docs[snapshot.docs.length - 1];
             document.getElementById('load-more-container').classList.remove('hidden');
         }
-        toggleLoader(false); isFetchingPosts = false;
+        toggleLoader(false);
+        isFetchingPosts = false;
     });
-}
+};
 
 const loadMorePosts = async () => {
     if (!lastVisiblePost || isFetchingPosts) return;
-    toggleLoader(true); isFetchingPosts = true;
+    toggleLoader(true);
+    isFetchingPosts = true;
     const nextQuery = query(collection(dbApp, "posts"), orderBy("timestamp", "desc"), startAfter(lastVisiblePost), limit(POSTS_LIMIT));
     const snapshot = await getDocs(nextQuery);
     const feedContainer = document.getElementById('feed-container');
 
     if (snapshot.docs.length > 0) {
         snapshot.docs.forEach(docSnap => {
-            const p = docSnap.data(); p.id = docSnap.id;
-            if(!document.getElementById(`post-card-${p.id}`)) {
+            const p = docSnap.data();
+            p.id = docSnap.id;
+            if (!document.getElementById(`post-card-${p.id}`)) {
                 const wrapper = document.createElement('div');
                 wrapper.innerHTML = generatePostHTML(p);
                 feedContainer.appendChild(wrapper.firstChild);
             }
         });
         lastVisiblePost = snapshot.docs[snapshot.docs.length - 1];
-        if(snapshot.docs.length < POSTS_LIMIT) document.getElementById('load-more-container').classList.add('hidden');
+        if (snapshot.docs.length < POSTS_LIMIT) document.getElementById('load-more-container').classList.add('hidden');
     } else {
         document.getElementById('load-more-container').classList.add('hidden');
     }
-    toggleLoader(false); isFetchingPosts = false;
+    toggleLoader(false);
+    isFetchingPosts = false;
 };
 
 // Chat Engine Room
 const openInbox = (user) => {
-    toggleLoader(true); activeChatPartner = user;
+    toggleLoader(true);
+    activeChatPartner = user;
     document.getElementById('users-page').classList.add('hidden');
     document.getElementById('profile-page').classList.add('hidden');
     document.getElementById('inbox-page').classList.remove('hidden');
     document.getElementById('pName').innerText = user.username;
     document.getElementById('pPic').src = user.profilePic || defaultPic;
-    
-    const ids = [currentUser.id, user.id].sort(); currentChatId = ids[0] + '_' + ids[1];
-    onValue(ref(dbChat, 'chats/'+currentChatId), (snap) => {
-        const box = document.getElementById('chat-box'); box.innerHTML = "";
+
+    const ids = [currentUser.id, user.id].sort();
+    currentChatId = ids[0] + '_' + ids[1];
+    onValue(ref(dbChat, 'chats/' + currentChatId), (snap) => {
+        const box = document.getElementById('chat-box');
+        box.innerHTML = "";
         snap.forEach(c => {
-            const m = c.val(); const isSent = m.sender === currentUser.id;
-            box.innerHTML += `<div class="message-wrapper ${isSent?'sent':'received'}"><div class="message-bubble ${isSent?'sent':'received'}">${m.text}</div></div>`;
+            const m = c.val();
+            const isSent = m.sender === currentUser.id;
+            box.innerHTML += `<div class="message-wrapper ${isSent ? 'sent' : 'received'}"><div class="message-bubble ${isSent ? 'sent' : 'received'}">${m.text}</div></div>`;
         });
-        box.scrollTop = box.scrollHeight; toggleLoader(false);
+        box.scrollTop = box.scrollHeight;
+        toggleLoader(false);
     });
 
     window.history.pushState({ page: 'inbox' }, 'Inbox');
-}
+};
 
 const sendMessage = async () => {
-    const input = document.getElementById('messageInput'); if(!input.value.trim()) return;
-    await push(ref(dbChat, 'chats/'+currentChatId), { sender: currentUser.id, text: input.value, timestamp: Date.now() });
+    const input = document.getElementById('messageInput');
+    if (!input.value.trim()) return;
+    await push(ref(dbChat, 'chats/' + currentChatId), { sender: currentUser.id, text: input.value, timestamp: Date.now() });
     input.value = "";
-}
+};
 
-// User Actions
+// User Actions (NO SIZE LIMIT)
 const uploadPhoto = (event) => {
-    const file = event.target.files[0]; if (!file) return;
-    if (file.size > 0.5 * 1024 * 1024) { alert("File size too large! Select under 500KB."); return; }
+    const file = event.target.files[0];
+    if (!file) return;
     toggleLoader(true);
     const reader = new FileReader();
     reader.onload = async (e) => {
-        const img = await compressImage(e.target.result, 300, 300);
+        const img = await compressImage(e.target.result, 400, 400);
         await updateDoc(doc(dbAuth, "users", currentUser.id), { profilePic: img });
-        currentUser.profilePic = img; localStorage.setItem('user', JSON.stringify(currentUser)); location.reload();
+        currentUser.profilePic = img;
+        localStorage.setItem('user', JSON.stringify(currentUser));
+        location.reload();
     };
     reader.readAsDataURL(file);
 };
@@ -426,7 +763,9 @@ const changeName = async () => {
     if (newName && newName.trim() !== "") {
         toggleLoader(true);
         await updateDoc(doc(dbAuth, "users", currentUser.id), { username: newName.trim() });
-        currentUser.username = newName.trim(); localStorage.setItem('user', JSON.stringify(currentUser)); location.reload();
+        currentUser.username = newName.trim();
+        localStorage.setItem('user', JSON.stringify(currentUser));
+        location.reload();
     }
 };
 
@@ -439,49 +778,66 @@ const toggleTheme = () => {
 };
 
 function updateThemeButton(theme) {
-    const btn = document.getElementById('theme-toggle-btn'); if(!btn) return;
-    btn.innerHTML = theme === 'light' ? `<i class="fas fa-sun"></i> <span>Light Mode</span>` : `<i class="fas fa-moon"></i> <span>Dark Mode</span>`;
+    const btn = document.getElementById('theme-toggle-btn');
+    if (!btn) return;
+    btn.innerHTML = theme === 'light'
+        ? `<i class="fas fa-sun"></i> <span>Light Mode</span>`
+        : `<i class="fas fa-moon"></i> <span>Dark Mode</span>`;
 }
 
-// Global Event Delegation for Dynamic Elements
+// Global Event Delegation
 document.addEventListener('click', async (e) => {
+    if (e.target.closest('.share-link-btn')) {
+        const pid = e.target.closest('.share-link-btn').getAttribute('data-pid');
+        if (pid) copyPostLink(pid);
+        return;
+    }
     if (e.target.classList.contains('profile-click') || e.target.classList.contains('visitor-name') || e.target.classList.contains('comment-user')) {
-        const uid = e.target.getAttribute('data-uid'); if(uid) visitProfile(uid);
+        const uid = e.target.getAttribute('data-uid');
+        if (uid && currentUser) visitProfile(uid);
     }
     if (e.target.classList.contains('like-toggle-action')) {
-        const pid = e.target.getAttribute('data-pid'); if(pid) toggleLike(pid);
+        const pid = e.target.getAttribute('data-pid');
+        if (pid) toggleLike(pid);
     }
     if (e.target.classList.contains('comment-toggle-action')) {
-        const pid = e.target.getAttribute('data-pid'); const el = document.getElementById(`comments-${pid}`);
-        if(el) el.style.display = el.style.display === 'block' ? 'none' : 'block';
+        const pid = e.target.getAttribute('data-pid');
+        const el = document.getElementById(`comments-${pid}`);
+        if (el) el.style.display = el.style.display === 'block' ? 'none' : 'block';
     }
     if (e.target.classList.contains('comment-submit')) {
-        const pid = e.target.getAttribute('data-pid'); if(pid) addComment(pid);
+        const pid = e.target.getAttribute('data-pid');
+        if (pid) addComment(pid);
     }
     if (e.target.classList.contains('post-delete')) {
         const pid = e.target.getAttribute('data-pid');
-        if(pid && confirm("Delete this post?")) {
-            await deleteDoc(doc(dbApp, "posts", pid)); const el = document.getElementById(`post-card-${pid}`); if(el) el.remove();
+        if (pid && confirm("Delete this post?")) {
+            await deleteDoc(doc(dbApp, "posts", pid));
+            const el = document.getElementById(`post-card-${pid}`);
+            if (el) el.remove();
         }
     }
-    if (e.target.getInnerHTML === 'fa-trash' || e.target.classList.contains('fa-trash')) {
-        const pid = e.target.getAttribute('data-pid'); const cid = e.target.getAttribute('data-cid');
-        if(pid && cid && confirm("Delete comment?")) {
-            const postRef = doc(dbApp, "posts", pid); const snap = await getDoc(postRef);
-            if(snap.exists()){
-                let comments = snap.data().comments || {}; delete comments[cid];
-                await updateDoc(postRef, { comments: comments });
+    if (e.target.classList.contains('fa-trash')) {
+        const pid = e.target.getAttribute('data-pid');
+        const cid = e.target.getAttribute('data-cid');
+        if (pid && cid && currentUser && confirm("Delete comment?")) {
+            const postRef = doc(dbApp, "posts", pid);
+            const snap = await getDoc(postRef);
+            if (snap.exists()) {
+                const comments = snap.data().comments || {};
+                delete comments[cid];
+                await updateDoc(postRef, { comments });
             }
         }
     }
 });
 
-// DEVICE BACK BUTTON HANDLER LOGIC
-// ========================================================
-window.addEventListener('popstate', (event) => {
+// Device Back Button Handler
+window.addEventListener('popstate', () => {
     const inboxPage = document.getElementById('inbox-page');
     const usersPage = document.getElementById('users-page');
     const profilePage = document.getElementById('profile-page');
+    const videosPage = document.getElementById('videos-page');
 
     if (!inboxPage.classList.contains('hidden')) {
         inboxPage.classList.add('hidden');
@@ -490,10 +846,10 @@ window.addEventListener('popstate', (event) => {
     } else if (!usersPage.classList.contains('hidden')) {
         usersPage.classList.add('hidden');
         window.history.pushState({ page: 'home' }, 'Home');
-    } else if (!profilePage.classList.contains('hidden')) {
+    } else if (!profilePage.classList.contains('hidden') || !videosPage.classList.contains('hidden')) {
         showNewsfeed();
         window.history.pushState({ page: 'home' }, 'Home');
-    } else {
+    } else if (currentUser) {
         if (confirm("Do you want to exit TCHAT?")) {
             navigator.app ? navigator.app.exitApp() : window.close();
         } else {
@@ -501,9 +857,8 @@ window.addEventListener('popstate', (event) => {
         }
     }
 });
-// ========================================================
 
-// Bind UI Static Listeners
+// Bind Static UI Listeners
 document.getElementById('toRegTxt').addEventListener('click', () => toggleAuth(true));
 document.getElementById('toLoginTxt').addEventListener('click', () => toggleAuth(false));
 document.getElementById('loginBtn').addEventListener('click', login);
@@ -512,9 +867,26 @@ document.getElementById('logoutBtn').addEventListener('click', logout);
 document.getElementById('postMediaInput').addEventListener('change', handlePostMediaSelect);
 document.getElementById('clearMediaBtn').addEventListener('click', clearSelectedMedia);
 document.getElementById('createPostBtn').addEventListener('click', createPost);
-document.getElementById('myPic').addEventListener('click', () => visitProfile(currentUser.id));
-document.getElementById('postMyPic').addEventListener('click', () => visitProfile(currentUser.id));
+document.getElementById('myPic').addEventListener('click', () => currentUser && visitProfile(currentUser.id));
+document.getElementById('postMyPic').addEventListener('click', () => currentUser && visitProfile(currentUser.id));
 document.getElementById('feedHomeLink').addEventListener('click', showNewsfeed);
+document.getElementById('videosTabLink').addEventListener('click', showVideosPage);
+document.getElementById('videoSortLatestBtn').addEventListener('click', () => {
+    videoSortMode = 'latest';
+    document.getElementById('videoSortLatestBtn').classList.add('active');
+    document.getElementById('videoSortForYouBtn').classList.remove('active');
+    renderVideosFeed();
+});
+document.getElementById('videoSortForYouBtn').addEventListener('click', () => {
+    videoSortMode = 'foryou';
+    document.getElementById('videoSortForYouBtn').classList.add('active');
+    document.getElementById('videoSortLatestBtn').classList.remove('active');
+    renderVideosFeed();
+});
+document.getElementById('guestOpenLoginBtn').addEventListener('click', () => {
+    document.getElementById('guest-post-viewer').classList.add('hidden');
+    document.getElementById('auth-container').style.display = 'flex';
+});
 document.getElementById('profileBackBtn').addEventListener('click', () => { showNewsfeed(); window.history.back(); });
 document.getElementById('theme-toggle-btn').addEventListener('click', toggleTheme);
 document.getElementById('loadMoreBtn').addEventListener('click', loadMorePosts);
@@ -524,40 +896,56 @@ document.getElementById('inboxCloseBtn').addEventListener('click', () => { docum
 document.getElementById('sendMessageBtn').addEventListener('click', sendMessage);
 document.getElementById('fileInput').addEventListener('change', uploadPhoto);
 document.getElementById('edit-name-icon').addEventListener('click', changeName);
-document.getElementById('pPic').addEventListener('click', () => { if(activeChatPartner) visitProfile(activeChatPartner.id); });
-document.getElementById('pName').addEventListener('click', () => { if(activeChatPartner) visitProfile(activeChatPartner.id); });
+document.getElementById('pPic').addEventListener('click', () => { if (activeChatPartner) visitProfile(activeChatPartner.id); });
+document.getElementById('pName').addEventListener('click', () => { if (activeChatPartner) visitProfile(activeChatPartner.id); });
 
 // App Init Trigger
 const savedTheme = localStorage.getItem('theme') || 'dark';
 document.documentElement.setAttribute('data-theme', savedTheme);
 
-if(currentUser) {
+const sharedPostId = getSharedPostIdFromUrl();
+
+if (sharedPostId && !currentUser) {
+    openGuestSharedPost(sharedPostId);
+} else if (currentUser) {
     toggleLoader(true);
     document.getElementById('auth-container').style.display = 'none';
     document.getElementById('app-interface').style.display = 'flex';
     document.getElementById('myPic').src = currentUser.profilePic || defaultPic;
     document.getElementById('postMyPic').src = currentUser.profilePic || defaultPic;
-    
+
     fetchInitialPosts();
+    startVideosFeedListener();
+
+    if (sharedPostId) {
+        setTimeout(() => {
+            const card = document.getElementById(`post-card-${sharedPostId}`);
+            if (card) card.scrollIntoView({ behavior: 'smooth' });
+        }, 1000);
+    }
 
     window.history.pushState({ page: 'home' }, 'Home');
 
     onSnapshot(collection(dbAuth, "users"), (snap) => {
-        const list = document.getElementById('users-list'); list.innerHTML = "";
+        const list = document.getElementById('users-list');
+        list.innerHTML = "";
         snap.forEach(c => {
             const u = c.data();
-            if(u.id !== currentUser.id) {
-                const div = document.createElement('div'); div.className = 'chat-item';
+            if (u.id !== currentUser.id) {
+                const div = document.createElement('div');
+                div.className = 'chat-item';
                 div.innerHTML = `<img src="${u.profilePic || defaultPic}"><div><h4>${u.username}</h4><small>Tap to chat</small></div>`;
-                div.onclick = () => openInbox(u); list.appendChild(div);
+                div.onclick = () => openInbox(u);
+                list.appendChild(div);
 
-                const ids = [currentUser.id, u.id].sort(); const chatRoomId = ids[0] + '_' + ids[1];
+                const ids = [currentUser.id, u.id].sort();
+                const chatRoomId = ids[0] + '_' + ids[1];
                 if (!globalChatListeners[chatRoomId]) {
                     let lastMsgTime = Date.now();
                     globalChatListeners[chatRoomId] = onValue(ref(dbChat, 'chats/' + chatRoomId), (chatSnap) => {
                         chatSnap.forEach(msgNode => {
                             const m = msgNode.val();
-                            if(m.timestamp > lastMsgTime) { lastMsgTime = m.timestamp; }
+                            if (m.timestamp > lastMsgTime) { lastMsgTime = m.timestamp; }
                         });
                     });
                 }
