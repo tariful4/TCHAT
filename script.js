@@ -68,7 +68,6 @@ function getSharedPostIdFromUrl() {
     const tchatParam = params.get('tchat');
     if (tchatParam) return tchatParam;
 
-    // Fallback if someone shares /tchat/post_123
     const match = window.location.pathname.match(/tchat[/_-]([a-zA-Z0-9_]+)/i);
     return match ? match[0] : null;
 }
@@ -84,8 +83,7 @@ async function copyPostLink(postId) {
 }
 
 function extractVideoTags(text = "") {
-    const tags = (text.toLowerCase().match(/#[\w\u0980-\u09FF]+/g) || []).map(t => t.slice(1));
-    return tags;
+    return (text.toLowerCase().match(/#[\w\u0980-\u09FF]+/g) || []).map(t => t.slice(1));
 }
 
 function getWatchProfile() {
@@ -138,12 +136,14 @@ function generatePostHTML(p, options = {}) {
 
     const mediaSrc = p.media || p.mediaUrl || "";
     let mediaMarkup = "";
-    if (mediaSrc) {
+    if (mediaSrc && !p.isLocalOnlyMedia) {
         if (p.mediaType === 'video') {
             mediaMarkup = `<div class="post-media-container"><video class="tchat-video" data-pid="${p.id}" src="${mediaSrc}" controls playsinline preload="metadata"></video></div>`;
         } else {
             mediaMarkup = `<div class="post-media-container"><img src="${mediaSrc}" loading="lazy"></div>`;
         }
+    } else if (p.fileName) {
+        mediaMarkup = `<div class="post-media-container"><p style="opacity:0.75;font-size:13px;">Attachment: ${p.fileName} (Storage upload required for cross-device playback)</p></div>`;
     }
 
     const canDeletePost = !isGuest && currentUser && p.uid === currentUser.id;
@@ -294,7 +294,7 @@ const logout = () => {
     location.reload();
 };
 
-// Media Selector (NO FILE SIZE LIMIT)
+// Media Selector
 const handlePostMediaSelect = (event) => {
     const file = event.target.files[0];
     if (!file) return;
@@ -314,7 +314,7 @@ const handlePostMediaSelect = (event) => {
 
     const statusEl = document.getElementById('uploadStatusText');
     const sizeMB = (file.size / (1024 * 1024)).toFixed(2);
-    statusEl.innerText = `Selected ${selectedPostMediaType}: ${file.name} (${sizeMB} MB) — No size limit`;
+    statusEl.innerText = `Selected ${selectedPostMediaType}: ${file.name} (${sizeMB} MB)`;
     statusEl.classList.remove('hidden');
 
     if (selectedPostMediaType === 'image' && file.size < 8 * 1024 * 1024) {
@@ -452,7 +452,7 @@ const showVideosPage = () => {
 };
 
 // ========================================================
-// CREATE POST (NO FILE SIZE LIMIT)
+// CREATE POST
 // ========================================================
 const createPost = async () => {
     if (!currentUser) return;
@@ -482,8 +482,6 @@ const createPost = async () => {
             statusEl.classList.remove('hidden');
             statusEl.innerText = `Uploading ${selectedPostFile.name}...`;
 
-            // If small enough for Firestore inline base64, store directly;
-            // for multi-MB/GB files, store local/session object or external URL metadata without blocking.
             if (selectedPostMediaType === 'image' && selectedPostMediaRaw) {
                 postObj.media = selectedPostMediaRaw;
                 postObj.mediaType = 'image';
@@ -494,16 +492,12 @@ const createPost = async () => {
                     r.readAsDataURL(selectedPostFile);
                 });
                 postObj.media = base64;
-                postObj.mediaType = selectedPostMediaMediaType || selectedPostMediaType;
+                postObj.mediaType = selectedPostMediaType;
             } else {
-                // Large MB/GB file: keep metadata + blob preview URL for current session
-                // (Connect Firebase Storage / S3 upload here for cross-device GB streaming)
-                const blobUrl = URL.createObjectURL(selectedPostFile);
-                postObj.media = blobUrl;
                 postObj.mediaType = selectedPostMediaType;
                 postObj.fileName = selectedPostFile.name;
                 postObj.fileSizeBytes = selectedPostFile.size;
-                postObj.isLargeLocalMedia = true;
+                postObj.isLocalOnlyMedia = true;
             }
         }
 
@@ -742,7 +736,7 @@ const sendMessage = async () => {
     input.value = "";
 };
 
-// User Actions (NO SIZE LIMIT)
+// User Actions
 const uploadPhoto = (event) => {
     const file = event.target.files[0];
     if (!file) return;
@@ -787,8 +781,9 @@ function updateThemeButton(theme) {
 
 // Global Event Delegation
 document.addEventListener('click', async (e) => {
-    if (e.target.closest('.share-link-btn')) {
-        const pid = e.target.closest('.share-link-btn').getAttribute('data-pid');
+    const shareBtn = e.target.closest('.share-link-btn');
+    if (shareBtn) {
+        const pid = shareBtn.getAttribute('data-pid');
         if (pid) copyPostLink(pid);
         return;
     }
