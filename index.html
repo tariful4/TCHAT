@@ -2,188 +2,162 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Diara Social - Full Version</title>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+
+    <meta name="description" content="TCHAT - A social platform developed by Tariful. Contact: tariful404@gmail.com, Phone: 01727515610">
+    <meta name="keywords" content="TCHAT, Tariful, Messenger, Social App">
+    <meta name="author" content="Tariful">
+
+    <title>TCHAT</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+    <link rel="stylesheet" href="style.css?v=2.1.0">
 </head>
-<body class="theme-default">
+<body>
 
-<div id="loading-overlay" class="hidden">
-    <div class="spinner"></div>
-</div>
-
-<!-- AUTH SCREEN -->
-<div id="auth-screen">
-    <div class="auth-card">
-        <div class="auth-logo">
-            <i class="fas fa-feather-alt"></i>
-            <h1 id="authTitle">Diara Social</h1>
-            <p id="authSubtitle">Welcome back! Sign in to continue.</p>
-        </div>
-
-        <div id="auth-error" class="auth-error"></div>
-
-        <div id="login-form">
-            <div class="input-group">
-                <i class="fas fa-envelope"></i>
-                <input type="email" id="loginEmail" placeholder="Email Address">
-            </div>
-            <div class="input-group">
-                <i class="fas fa-lock"></i>
-                <input type="password" id="loginPassword" placeholder="Password">
-            </div>
-            <button class="auth-btn" id="loginBtn">Sign In</button>
-            <div class="auth-switch">
-                Don't have an account? <a id="showRegister">Create Account</a>
-            </div>
-        </div>
-
-        <div id="register-form" class="hidden">
-            <div class="input-group">
-                <i class="fas fa-user"></i>
-                <input type="text" id="regName" placeholder="Full Name">
-            </div>
-            <div class="input-group">
-                <i class="fas fa-envelope"></i>
-                <input type="email" id="regEmail" placeholder="Email Address">
-            </div>
-            <div class="input-group">
-                <i class="fas fa-lock"></i>
-                <input type="password" id="regPassword" placeholder="Password (min 6 chars)">
-            </div>
-            <button class="auth-btn" id="registerBtn">Sign Up</button>
-            <div class="auth-switch">
-                Already have an account? <a id="showLogin">Sign In</a>
-            </div>
+    <div id="loader-overlay" class="hidden">
+        <div class="dots-loader">
+            <div></div><div></div><div></div>
         </div>
     </div>
-</div>
 
-<!-- MAIN APP -->
-<div id="app-screen" class="hidden">
-    <div class="header">
-        <img id="myPic" class="post-avatar" src="">
-        <div class="nav-tabs">
-            <h2 id="feedHomeLink" class="active-tab">Feed</h2>
-            <h2 id="videosTabLink">Videos</h2>
+    <!-- Guest Shared Post Viewer (No account required) -->
+    <div id="guest-post-viewer" class="hidden">
+        <div class="header">
+            <h2 id="guestLogo">TCHAT</h2>
+            <button type="button" id="guestOpenLoginBtn" class="post-btn">Login / Join</button>
         </div>
-        <i class="fas fa-sign-out-alt" id="logoutBtn" style="color:#8c442c; font-size: 18px;"></i>
+        <div id="guest-post-container" class="page-content"></div>
     </div>
 
-    <!-- NEWSFEED PAGE -->
-    <div id="newsfeed-page" class="page-content">
-        <div class="post-box">
-            <div class="post-box-top">
-                <img id="postBoxPic" class="post-avatar" src="">
-                <textarea id="postInput" placeholder="What's on your mind?"></textarea>
+    <div id="auth-container">
+        <div id="login-form" class="auth-card">
+            <a href="tchat.apk" download style="display: block; color: #f5d020; font-size: 14px; font-weight: bold; text-decoration: none; margin-bottom: 10px;">
+                <i class="fas fa-download"></i> Download APK
+            </a>
+            <h1 class="app-logo">TCHAT</h1>
+            <input type="text" id="loginEmailPhone" placeholder="Email or Phone">
+            <input type="password" id="loginPass" placeholder="Password">
+            <button type="button" id="loginBtn">Login</button>
+            <p class="toggle-txt" id="toRegTxt">Create New Account</p>
+        </div>
+        <div id="reg-form" class="auth-card" style="display:none;">
+            <h1 class="app-logo">✨ Register ✨</h1>
+            <input type="text" id="regEmailPhone" placeholder="Email or Phone">
+            <input type="password" id="regPass" placeholder="Password">
+            <button type="button" id="regBtn">Register</button>
+            <p class="toggle-txt" id="toLoginTxt">Back to Login</p>
+        </div>
+    </div>
+
+    <div id="app-interface">
+        <div class="header">
+            <img id="myPic" class="post-avatar" src="">
+            <div class="nav-tabs">
+                <h2 id="feedHomeLink" class="active-tab">Feed</h2>
+                <h2 id="videosTabLink">Videos</h2>
             </div>
-            <div id="mediaPreviewContainer">
-                <button class="remove-media-btn" id="removeMediaBtn"><i class="fas fa-times"></i></button>
-            </div>
-            <div class="post-box-bottom">
-                <div class="media-actions">
-                    <label for="postMediaInput" class="media-btn">
-                        <i class="fas fa-photo-video"></i> Photo/Video
+            <i class="fas fa-sign-out-alt" id="logoutBtn" style="color:#8c442c; font-size: 18px; cursor:pointer;"></i>
+        </div>
+
+        <div id="newsfeed-page" class="page-content">
+            <div class="create-post">
+                <div class="post-input-row">
+                    <img id="postMyPic" class="post-avatar" src="">
+                    <input type="text" id="postText" placeholder="What's on your mind? (e.g. #gaming #music)">
+                </div>
+
+                <div id="mediaPreviewContainer" class="media-preview-area">
+                    <button class="cancel-media-btn" id="clearMediaBtn"><i class="fas fa-times"></i></button>
+                </div>
+
+                <div class="post-options-row">
+                    <label for="postMediaInput" class="media-upload-btn">
+                        <i class="fas fa-images"></i> Photo / Video (Any Size)
                     </label>
                     <input type="file" id="postMediaInput" accept="image/*,video/*" style="display:none;">
+                    <button class="post-btn" id="createPostBtn">Post</button>
                 </div>
-                <button class="post-btn" id="submitPostBtn">Post</button>
+                <div id="uploadStatusText" class="upload-status hidden"></div>
+            </div>
+            <div id="feed-container"></div>
+            <div id="load-more-container" class="load-more-container hidden">
+                <button class="load-more-btn" id="loadMoreBtn">Load More</button>
             </div>
         </div>
 
-        <div id="feed-container"></div>
-        <div id="load-more-container" class="load-more-container hidden">
-            <button class="load-more-btn" id="loadMoreBtn">Load More Posts</button>
-        </div>
-    </div>
-
-    <!-- SEPARATE VIDEOS PAGE -->
-    <div id="videos-page" class="page-content hidden">
-        <div id="videos-container"></div>
-        <div id="videos-load-more-container" class="load-more-container hidden">
-            <button class="load-more-btn" id="videosLoadMoreBtn">Load More Videos</button>
-        </div>
-    </div>
-
-    <!-- PROFILE PAGE -->
-    <div id="profile-page" class="page-content hidden">
-        <div class="profile-header">
-            <div class="profile-cover"></div>
-            <div class="profile-avatar-wrap">
-                <img id="profilePicView" class="profile-avatar-lg" src="">
-                <label for="profilePicInput" id="changePicBtn" class="change-pic-btn hidden">
-                    <i class="fas fa-camera"></i>
-                </label>
-                <input type="file" id="profilePicInput" accept="image/*" style="display:none;">
+        <div id="videos-page" class="page-content hidden">
+            <div class="videos-toolbar">
+                <button type="button" id="videoSortLatestBtn" class="video-filter-btn active">Newest First</button>
+                <button type="button" id="videoSortForYouBtn" class="video-filter-btn">For You</button>
             </div>
-            <h2 id="profileNameView" class="profile-name"></h2>
-            <p id="profileBioView" class="profile-bio"></p>
-
-            <div id="profileOwnerActions" class="profile-actions hidden">
-                <button class="btn-primary" id="editProfileBtn"><i class="fas fa-edit"></i> Edit Profile</button>
-            </div>
-            <div id="profileVisitorActions" class="profile-actions hidden">
-                <button class="btn-primary" id="messageUserBtn"><i class="fas fa-comment"></i> Message</button>
-            </div>
+            <div id="videos-container"></div>
         </div>
 
-        <div id="profile-edit-box" class="edit-profile-box hidden">
-            <input type="text" id="editNameInput" placeholder="Your Name">
-            <textarea id="editBioInput" placeholder="Write a short bio..."></textarea>
-            <div class="edit-actions">
-                <button class="btn-secondary" id="cancelEditProfileBtn">Cancel</button>
-                <button class="btn-primary" id="saveProfileBtn">Save</button>
+        <div id="profile-page" class="page-content hidden">
+            <div class="header">
+                <i class="fas fa-arrow-left" id="profileBackBtn" style="cursor:pointer;"></i>
+                <h2 style="margin-left: 15px; flex: 1;">Profile</h2>
             </div>
-        </div>
+            <div class="profile-container">
+                <div class="profile-pic-wrapper">
+                    <img id="profPic" class="big-prof-pic" src="">
+                    <label id="cam-label" for="fileInput" class="cam-icon">
+                        <i class="fas fa-camera"></i>
+                    </label>
+                    <input type="file" id="fileInput" accept="image/*" style="display: none;">
+                </div>
+                <div style="display: flex; align-items: center; justify-content: center; margin-top:15px;">
+                    <h3 id="profName" style="font-size: 22px;">Name</h3>
+                    <i id="edit-name-icon" class="fas fa-pen" style="margin-left: 10px; color:#8c442c; cursor:pointer;"></i>
+                </div>
 
-        <div id="profile-visitors-box" class="visitors-box hidden">
-            <div class="visitors-title">
-                <i class="fas fa-eye"></i> Recent Profile Visitors
+                <div id="profile-actions-area">
+                    <button id="msg-btn-prof">Message</button>
+                    <button id="theme-toggle-btn" class="theme-btn">
+                        <i class="fas fa-moon"></i> <span>Dark Mode</span>
+                    </button>
+                </div>
             </div>
-            <div id="visitorsList" class="visitors-list"></div>
+
+            <div id="profile-visitors-dashboard" class="visitors-section hidden">
+                <h4><i class="fas fa-eye"></i> Profile Visitors</h4>
+                <div id="visitors-list-container" class="visitors-list"></div>
+            </div>
+
+            <div id="user-posts-container"></div>
         </div>
 
-        <div class="profile-posts-title">Posts</div>
-        <div id="profile-posts-container"></div>
-    </div>
-</div>
-
-<!-- COMMENTS MODAL -->
-<div id="comments-modal" class="modal hidden">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h3>Comments</h3>
-            <i class="fas fa-times" id="closeCommentsModal"></i>
-        </div>
-        <div id="comments-list" class="comments-list"></div>
-        <div class="comment-input-row">
-            <input type="text" id="commentInput" placeholder="Write a comment...">
-            <button id="sendCommentBtn"><i class="fas fa-paper-plane"></i></button>
+        <div id="chat-toggle-btn">
+            <i class="fas fa-comment-dots"></i>
         </div>
     </div>
-</div>
 
-<!-- CHAT DRAWER -->
-<div id="chat-drawer" class="hidden">
-    <div class="chat-header">
-        <div class="chat-user-info">
-            <i class="fas fa-arrow-left" id="closeChatBtn"></i>
-            <img id="chatUserPic" src="">
-            <span id="chatUserName"></span>
+    <div id="users-page" class="hidden">
+        <div class="header">
+            <i class="fas fa-arrow-left" id="chatListCloseBtn"></i>
+            <h2 style="margin-left: 15px; flex: 1;">Messages</h2>
+        </div>
+        <div id="users-list"></div>
+    </div>
+
+    <div id="inbox-page" class="hidden">
+        <div class="header">
+            <i class="fas fa-arrow-left" id="inboxCloseBtn"></i>
+            <img id="pPic" class="post-avatar" style="margin-left:15px; cursor:pointer;" src="">
+            <div style="margin-left:12px; flex:1;">
+                <h4 id="pName" style="font-size: 15px; cursor:pointer;">Name</h4>
+            </div>
+        </div>
+        <div id="chat-box"></div>
+        <div class="chat-footer">
+            <input type="text" id="messageInput" placeholder="Type a message...">
+            <button id="sendMessageBtn" style="background:transparent; border:none; color:#0084ff; font-size:22px;"><i class="fas fa-paper-plane"></i></button>
         </div>
     </div>
-    <div id="chat-messages" class="chat-messages"></div>
-    <div class="chat-input-area">
-        <label for="chatMediaInput" class="chat-media-btn">
-            <i class="fas fa-image"></i>
-        </label>
-        <input type="file" id="chatMediaInput" accept="image/*" style="display:none;">
-        <input type="text" id="chatInput" placeholder="Type a message...">
-        <button id="sendChatBtn"><i class="fas fa-paper-plane"></i></button>
-    </div>
-</div>
 
-<script type="module" src="script.js"></script>
+    <script type="module" src="script.js?v=2.1.0"></script>
 </body>
 </html>
