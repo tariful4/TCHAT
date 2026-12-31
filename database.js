@@ -2,9 +2,6 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebas
 import { getDatabase } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
 import { getFirestore } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 
-// ========================================================
-// DATABASE CONFIGURATIONS
-// ========================================================
 const firebaseConfigAuth = {
     apiKey: "AIzaSyCOwXc5gc46tz1UjPEqcA993YS62clgV_k",
     authDomain: "tchat-46fdb.firebaseapp.com",
@@ -37,6 +34,6 @@ const appAuth = initializeApp(firebaseConfigAuth, "authInstance");
 const appApp = initializeApp(firebaseConfigApp, "appInstance");
 const appChat = initializeApp(firebaseConfigChat, "chatInstance");
 
-export const dbAuth = getFirestore(appAuth); 
-export const dbApp = getFirestore(appApp);   
-export const dbChat = getDatabase(appChat);  
+export const dbAuth = getFirestore(appAuth);
+export const dbApp = getFirestore(appApp);
+export const dbChat = getDatabase(appChat);
