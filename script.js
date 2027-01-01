@@ -1,4 +1,4 @@
-import { ref, push, onValue } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+import { ref, push, onValue, off } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
 import { doc, setDoc, getDoc, getDocs, collection, query, orderBy, limit, startAfter, onSnapshot, deleteDoc, updateDoc } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 
 import { dbAuth, dbApp, dbChat } from "./database.js";
@@ -6,7 +6,7 @@ import { dbAuth, dbApp, dbChat } from "./database.js";
 // ========================================================
 // VERSION CONTROL SYSTEM
 // ========================================================
-const APP_VERSION = "2.1.0";
+const APP_VERSION = "2.1.1";
 const savedVersion = localStorage.getItem('app_version');
 
 if (savedVersion !== APP_VERSION) {
@@ -26,10 +26,13 @@ if (savedVersion !== APP_VERSION) {
 
 let currentUser = JSON.parse(localStorage.getItem('user')) || null;
 let currentChatId = null;
+let currentChatRef = null;
 let activeChatPartner = null;
+let currentProfileUid = null;
 let currentProfileListener = null;
 let currentVisitorsListener = null;
 let currentVideosListener = null;
+let currentFeedListener = null;
 
 let selectedPostFile = null;
 let selectedPostMediaRaw = null;
@@ -39,9 +42,12 @@ let lastVisiblePost = null;
 let isFetchingPosts = false;
 const POSTS_LIMIT = 15;
 
+let allPostsCache = [];
+let feedSortMode = 'latest'; // 'latest' | 'foryou'
 let allVideosCache = [];
 let videoSortMode = 'latest'; // 'latest' | 'foryou'
 const watchTimers = new Map();
+const localVideoUrlCache = new Map();
 
 const defaultPic = "https://cdn-icons-png.flaticon.com/512/149/149071.png";
 let globalChatListeners = {};
@@ -54,13 +60,80 @@ function toggleLoader(show) {
 }
 
 // ========================================================
-// UNIQUE TCHAT POST LINK GENERATOR & GUEST VIEWER
+// LOCAL INDEXEDDB FOR LARGE VIDEO PLAYBACK (SMOOTH & NO HANG)
 // ========================================================
-function getTchatPostUrl(postId) {
+function openLocalMediaDB() {
+    return new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) return resolve(null);
+        const req = indexedDB.open('tchat_media_db', 1);
+        req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains('videos')) {
+                db.createObjectStore('videos', { keyPath: 'id' });
+            }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+async function saveLocalVideoBlob(postId, file) {
+    try {
+        const db = await openLocalMediaDB();
+        if (!db) return;
+        const tx = db.transaction('videos', 'readwrite');
+        tx.objectStore('videos').put({ id: postId, blob: file, savedAt: Date.now() });
+    } catch { /* ignore */ }
+}
+
+async function getLocalVideoUrl(postId) {
+    if (localVideoUrlCache.has(postId)) return localVideoUrlCache.get(postId);
+    try {
+        const db = await openLocalMediaDB();
+        if (!db) return null;
+        const blob = await new Promise((resolve) => {
+            const tx = db.transaction('videos', 'readonly');
+            const req = tx.objectStore('videos').get(postId);
+            req.onsuccess = () => resolve(req.result ? req.result.blob : null);
+            req.onerror = () => resolve(null);
+        });
+        if (!blob) return null;
+        const url = URL.createObjectURL(blob);
+        localVideoUrlCache.set(postId, url);
+        return url;
+    } catch {
+        return null;
+    }
+}
+
+function hydrateLocalVideos(rootEl = document) {
+    rootEl.querySelectorAll('video[data-local-pid]').forEach(async (videoEl) => {
+        const pid = videoEl.getAttribute('data-local-pid');
+        if (videoEl.getAttribute('src')) return;
+        const url = await getLocalVideoUrl(pid);
+        if (url) {
+            videoEl.src = url;
+            const note = videoEl.closest('.post-media-container')?.querySelector('.local-video-note');
+            if (note) note.remove();
+        }
+    });
+}
+
+// ========================================================
+// LINKS: POST & PROFILE + SAFE INBOX LINKIFIER
+// ========================================================
+function getBaseAppUrl() {
     const origin = window.location.origin;
     const path = window.location.pathname;
-    const base = path.includes('/TCHAT') ? `${origin}/TCHAT/` : `${origin}${path}`;
-    return `${base}?tchat=${encodeURIComponent(postId)}`;
+    return path.includes('/TCHAT') ? `${origin}/TCHAT/` : `${origin}${path}`;
+}
+
+function getTchatPostUrl(postId) {
+    return `${getBaseAppUrl()}?tchat=${encodeURIComponent(postId)}`;
+}
+
+function getProfileUrl(uid) {
+    return `${getBaseAppUrl()}?profile=${encodeURIComponent(uid)}`;
 }
 
 function getSharedPostIdFromUrl() {
@@ -72,14 +145,57 @@ function getSharedPostIdFromUrl() {
     return match ? match[0] : null;
 }
 
-async function copyPostLink(postId) {
-    const url = getTchatPostUrl(postId);
+function getProfileIdFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('profile') || params.get('u') || null;
+}
+
+async function copyTextToClipboard(text, label = "Link") {
     try {
-        await navigator.clipboard.writeText(url);
-        alert("Link copied:\n" + url);
+        await navigator.clipboard.writeText(text);
+        alert(`${label} copied:\n${text}`);
     } catch {
-        prompt("Copy this TCHAT link:", url);
+        prompt(`Copy this ${label}:`, text);
     }
+}
+
+async function copyPostLink(postId) {
+    await copyTextToClipboard(getTchatPostUrl(postId), "Post link");
+}
+
+function escapeHtml(str = "") {
+    return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+}
+
+function linkifyMessageText(text = "") {
+    const urlRegex = /(https?:\/\/[^\s<]+|www\.[^\s<]+)/gi;
+    let lastIndex = 0;
+    let out = "";
+    let match;
+
+    while ((match = urlRegex.exec(text)) !== null) {
+        const raw = match[0];
+        out += escapeHtml(text.slice(lastIndex, match.index));
+        const href = raw.toLowerCase().startsWith("www.") ? `https://${raw}` : raw;
+        try {
+            const parsed = new URL(href);
+            if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+                const safeHref = escapeHtml(parsed.toString());
+                out += `<a href="${safeHref}" target="_blank" rel="noopener noreferrer" class="chat-link">${escapeHtml(raw)}</a>`;
+            } else {
+                out += escapeHtml(raw);
+            }
+        } catch {
+            out += escapeHtml(raw);
+        }
+        lastIndex = match.index + raw.length;
+    }
+    out += escapeHtml(text.slice(lastIndex));
+    return out;
 }
 
 function extractVideoTags(text = "") {
@@ -90,28 +206,28 @@ function getWatchProfile() {
     return JSON.parse(localStorage.getItem('tchat_watch_profile') || '{"tags":{},"creators":{}}');
 }
 
-function recordVideoWatch(videoPost, secondsWatched) {
-    if (!videoPost || secondsWatched < 1) return;
+function recordVideoWatch(post, secondsWatched) {
+    if (!post || secondsWatched < 1) return;
     const profile = getWatchProfile();
-    profile.creators[videoPost.uid] = (profile.creators[videoPost.uid] || 0) + secondsWatched;
-    const tags = videoPost.tags && videoPost.tags.length ? videoPost.tags : extractVideoTags(videoPost.text || "");
+    profile.creators[post.uid] = (profile.creators[post.uid] || 0) + secondsWatched;
+    const tags = post.tags && post.tags.length ? post.tags : extractVideoTags(post.text || "");
     tags.forEach(tag => {
         profile.tags[tag] = (profile.tags[tag] || 0) + secondsWatched;
     });
     localStorage.setItem('tchat_watch_profile', JSON.stringify(profile));
-    if (videoSortMode === 'foryou') {
-        renderVideosFeed();
-    }
+    if (videoSortMode === 'foryou') renderVideosFeed();
+    if (feedSortMode === 'foryou') renderFeedList();
 }
 
-function scoreVideoForUser(videoPost) {
+function scorePostForUser(post) {
     const profile = getWatchProfile();
     let score = 0;
-    score += (profile.creators[videoPost.uid] || 0) * 2;
-    const tags = videoPost.tags && videoPost.tags.length ? videoPost.tags : extractVideoTags(videoPost.text || "");
+    score += (profile.creators[post.uid] || 0) * 2.5;
+    const tags = post.tags && post.tags.length ? post.tags : extractVideoTags(post.text || "");
     tags.forEach(tag => {
-        score += (profile.tags[tag] || 0) * 3;
+        score += (profile.tags[tag] || 0) * 3.5;
     });
+    if (currentUser && post.likes && post.likes[currentUser.id]) score += 1.5;
     return score;
 }
 
@@ -130,7 +246,7 @@ function generatePostHTML(p, options = {}) {
         Object.keys(p.comments).forEach(cid => {
             const c = p.comments[cid];
             const canDel = !isGuest && currentUser && c.uid === currentUser.id;
-            cmtHtml += `<div class="comment-item"><span class="comment-user" data-uid="${c.uid}">${c.name}:</span> ${c.text}${canDel ? `<div class="cmt-actions"><i class="fas fa-trash" data-pid="${p.id}" data-cid="${cid}"></i></div>` : ''}</div>`;
+            cmtHtml += `<div class="comment-item"><span class="comment-user" data-uid="${c.uid}">${escapeHtml(c.name)}:</span> ${escapeHtml(c.text)}${canDel ? `<div class="cmt-actions"><i class="fas fa-trash" data-pid="${p.id}" data-cid="${cid}"></i></div>` : ''}</div>`;
         });
     }
 
@@ -142,8 +258,10 @@ function generatePostHTML(p, options = {}) {
         } else {
             mediaMarkup = `<div class="post-media-container"><img src="${mediaSrc}" loading="lazy"></div>`;
         }
+    } else if (p.mediaType === 'video') {
+        mediaMarkup = `<div class="post-media-container"><video class="tchat-video" data-pid="${p.id}" data-local-pid="${p.id}" controls playsinline preload="metadata"></video><p class="local-video-note" style="opacity:0.75;font-size:12px;padding:8px;">Video: ${escapeHtml(p.fileName || 'video')} (Saved on this device; add Storage for cross-device sync)</p></div>`;
     } else if (p.fileName) {
-        mediaMarkup = `<div class="post-media-container"><p style="opacity:0.75;font-size:13px;">Attachment: ${p.fileName} (Storage upload required for cross-device playback)</p></div>`;
+        mediaMarkup = `<div class="post-media-container"><p style="opacity:0.75;font-size:13px;">Attachment: ${escapeHtml(p.fileName)}</p></div>`;
     }
 
     const canDeletePost = !isGuest && currentUser && p.uid === currentUser.id;
@@ -154,7 +272,7 @@ function generatePostHTML(p, options = {}) {
             <div class="post-header">
                 <img src="${p.pic || defaultPic}" class="post-avatar profile-click" data-uid="${p.uid}">
                 <div>
-                    <div class="post-user profile-click" data-uid="${p.uid}">${p.name}</div>
+                    <div class="post-user profile-click" data-uid="${p.uid}">${escapeHtml(p.name)}</div>
                     <div class="post-time">${new Date(p.timestamp).toLocaleString()}</div>
                 </div>
                 <button type="button" class="share-link-btn" data-pid="${p.id}" title="${shareUrl}">
@@ -162,7 +280,7 @@ function generatePostHTML(p, options = {}) {
                 </button>
                 ${canDeletePost ? `<i class="fas fa-trash-alt del-btn post-delete" data-pid="${p.id}"></i>` : ''}
             </div>
-            <div class="post-content">${p.text || ""}</div>
+            <div class="post-content">${linkifyMessageText(p.text || "")}</div>
             ${mediaMarkup}
             <div class="post-stats">
                 <span><i class="fas fa-thumbs-up"></i> <span id="like-count-${p.id}">${likeCount}</span></span>
@@ -202,11 +320,12 @@ async function openGuestSharedPost(postId) {
             const p = snap.data();
             p.id = snap.id;
             container.innerHTML = generatePostHTML(p, { isGuest: true });
+            hydrateLocalVideos(container);
             const sec = document.getElementById(`comments-${p.id}`);
             if (sec) sec.style.display = 'block';
         }
     } catch (e) {
-        container.innerHTML = `<div class="post-card"><p>Error loading post: ${e.message}</p></div>`;
+        container.innerHTML = `<div class="post-card"><p>Error loading post: ${escapeHtml(e.message)}</p></div>`;
     }
     toggleLoader(false);
 }
@@ -345,6 +464,7 @@ const clearSelectedMedia = () => {
 // Profile Sync Dashboard
 const visitProfile = async (uid) => {
     if (!currentUser) return;
+    currentProfileUid = uid;
     toggleLoader(true);
     if (currentProfileListener) { currentProfileListener(); currentProfileListener = null; }
     if (currentVisitorsListener) { currentVisitorsListener(); currentVisitorsListener = null; }
@@ -362,6 +482,8 @@ const visitProfile = async (uid) => {
 
     document.getElementById('profPic').src = userData.profilePic || defaultPic;
     document.getElementById('profName').innerText = userData.username;
+    const linkEl = document.getElementById('profLinkPreview');
+    if (linkEl) linkEl.innerText = getProfileUrl(uid);
 
     const isMe = uid === currentUser.id;
     document.getElementById('cam-label').style.display = isMe ? 'flex' : 'none';
@@ -398,7 +520,7 @@ const visitProfile = async (uid) => {
                     <div class="visitor-item">
                         <img src="${v.pic || defaultPic}" class="visitor-img">
                         <div class="visitor-info">
-                            <span class="visitor-name" data-uid="${v.uid}">${v.name}</span>
+                            <span class="visitor-name" data-uid="${v.uid}">${escapeHtml(v.name)}</span>
                             <div class="visitor-time">Visited: ${new Date(v.timestamp).toLocaleString()}</div>
                         </div>
                     </div>`;
@@ -410,12 +532,14 @@ const visitProfile = async (uid) => {
     const userPostsQuery = query(collection(dbApp, "posts"), orderBy("timestamp", "desc"));
     currentProfileListener = onSnapshot(userPostsQuery, (snap) => {
         const userFeed = document.getElementById('user-posts-container');
-        userFeed.innerHTML = "";
+        const rows = [];
         snap.forEach(c => {
             const p = c.data();
             p.id = c.id;
-            if (p.uid === uid) userFeed.innerHTML += generatePostHTML(p);
+            if (p.uid === uid) rows.push(generatePostHTML(p));
         });
+        userFeed.innerHTML = rows.join("");
+        hydrateLocalVideos(userFeed);
         toggleLoader(false);
     });
 
@@ -452,7 +576,7 @@ const showVideosPage = () => {
 };
 
 // ========================================================
-// CREATE POST
+// CREATE POST (SUPPORTS VIDEO ANY SIZE WITH LOCAL CACHE)
 // ========================================================
 const createPost = async () => {
     if (!currentUser) return;
@@ -485,15 +609,19 @@ const createPost = async () => {
             if (selectedPostMediaType === 'image' && selectedPostMediaRaw) {
                 postObj.media = selectedPostMediaRaw;
                 postObj.mediaType = 'image';
-            } else if (selectedPostFile.size <= 700 * 1024) {
-                const base64 = await new Promise((resolve) => {
+            } else if (selectedPostFile.size <= 680 * 1024) {
+                const base64 = await new Promise((resolve, reject) => {
                     const r = new FileReader();
                     r.onload = () => resolve(r.result);
+                    r.onerror = () => reject(r.error);
                     r.readAsDataURL(selectedPostFile);
                 });
                 postObj.media = base64;
                 postObj.mediaType = selectedPostMediaType;
             } else {
+                if (selectedPostMediaType === 'video') {
+                    await saveLocalVideoBlob(pId, selectedPostFile);
+                }
                 postObj.mediaType = selectedPostMediaType;
                 postObj.fileName = selectedPostFile.name;
                 postObj.fileSizeBytes = selectedPostFile.size;
@@ -512,22 +640,42 @@ const createPost = async () => {
 };
 
 // ========================================================
-// VIDEOS TAB (NEWEST FIRST + RELATED WATCH-TIME RANKING)
+// FEED & VIDEOS RANKING (NEWEST FIRST + PERSONALIZED)
 // ========================================================
+function renderFeedList() {
+    const feedContainer = document.getElementById('feed-container');
+    if (!feedContainer) return;
+
+    const sorted = [...allPostsCache].sort((a, b) => {
+        if (feedSortMode === 'foryou') {
+            const diff = scorePostForUser(b) - scorePostForUser(a);
+            if (diff !== 0) return diff;
+        }
+        return b.timestamp - a.timestamp;
+    });
+
+    const frag = document.createDocumentFragment();
+    sorted.forEach(p => {
+        const temp = document.createElement('div');
+        temp.innerHTML = generatePostHTML(p);
+        frag.appendChild(temp.firstElementChild);
+    });
+    feedContainer.innerHTML = "";
+    feedContainer.appendChild(frag);
+    hydrateLocalVideos(feedContainer);
+}
+
 function renderVideosFeed() {
     const container = document.getElementById('videos-container');
     if (!container) return;
 
-    let list = [...allVideosCache];
-    if (videoSortMode === 'foryou') {
-        list.sort((a, b) => {
-            const scoreDiff = scoreVideoForUser(b) - scoreVideoForUser(a);
-            if (scoreDiff !== 0) return scoreDiff;
-            return b.timestamp - a.timestamp;
-        });
-    } else {
-        list.sort((a, b) => b.timestamp - a.timestamp);
-    }
+    const list = [...allVideosCache].sort((a, b) => {
+        if (videoSortMode === 'foryou') {
+            const diff = scorePostForUser(b) - scorePostForUser(a);
+            if (diff !== 0) return diff;
+        }
+        return b.timestamp - a.timestamp;
+    });
 
     if (list.length === 0) {
         container.innerHTML = `<div class="post-card"><p style="opacity:0.7;">No videos posted yet.</p></div>`;
@@ -535,6 +683,7 @@ function renderVideosFeed() {
     }
 
     container.innerHTML = list.map(v => generatePostHTML(v)).join("");
+    hydrateLocalVideos(container);
 }
 
 function startVideosFeedListener() {
@@ -545,7 +694,7 @@ function startVideosFeedListener() {
         snap.forEach(d => {
             const p = d.data();
             p.id = d.id;
-            if (p.mediaType === 'video' && (p.media || p.mediaUrl)) {
+            if (p.mediaType === 'video' && (p.media || p.mediaUrl || p.isLocalOnlyMedia)) {
                 vids.push(p);
             }
         });
@@ -569,14 +718,14 @@ function flushVideoWatch(videoEl) {
     if (!start) return;
     watchTimers.delete(pid);
     const seconds = (Date.now() - start) / 1000;
-    const videoPost = allVideosCache.find(v => v.id === pid);
-    recordVideoWatch(videoPost, seconds);
+    const post = allVideosCache.find(v => v.id === pid) || allPostsCache.find(p => p.id === pid);
+    recordVideoWatch(post, seconds);
 }
 
 document.addEventListener('pause', (e) => flushVideoWatch(e.target), true);
 document.addEventListener('ended', (e) => flushVideoWatch(e.target), true);
 
-// Optimistic Like
+// Optimistic Like + Boost Related Score
 const toggleLike = async (pid) => {
     if (!currentUser) { alert("Please login to like posts."); return; }
     const likeBtn = document.getElementById(`like-btn-${pid}`);
@@ -588,6 +737,9 @@ const toggleLike = async (pid) => {
 
     likeBtn.classList.toggle('liked', !isAlreadyLiked);
     likeCountEl.innerText = isAlreadyLiked ? currentCount - 1 : currentCount + 1;
+
+    const post = allPostsCache.find(p => p.id === pid) || allVideosCache.find(v => v.id === pid);
+    if (!isAlreadyLiked && post) recordVideoWatch(post, 4);
 
     try {
         const postRef = doc(dbApp, "posts", pid);
@@ -617,54 +769,33 @@ const addComment = async (pid) => {
         comments[cId] = { cid: cId, uid: currentUser.id, name: currentUser.username, text: txt, timestamp: Date.now() };
         await updateDoc(postRef, { comments });
         inp.value = "";
+        const post = allPostsCache.find(p => p.id === pid) || allVideosCache.find(v => v.id === pid);
+        if (post) recordVideoWatch(post, 5);
     }
 };
 
 const fetchInitialPosts = async () => {
     toggleLoader(true);
     isFetchingPosts = true;
-    const feedContainer = document.getElementById('feed-container');
-    feedContainer.innerHTML = "";
+    if (currentFeedListener) { currentFeedListener(); currentFeedListener = null; }
 
     const qRef = query(collection(dbApp, "posts"), orderBy("timestamp", "desc"), limit(POSTS_LIMIT));
-    onSnapshot(qRef, (snapshot) => {
+    currentFeedListener = onSnapshot(qRef, (snapshot) => {
+        const map = new Map();
+        allPostsCache.forEach(p => map.set(p.id, p));
+
         snapshot.docChanges().forEach((change) => {
             const p = change.doc.data();
             p.id = change.doc.id;
-            const existingCard = document.getElementById(`post-card-${p.id}`);
-
-            if (change.type === "added") {
-                if (!existingCard) {
-                    const wrapper = document.createElement('div');
-                    wrapper.innerHTML = generatePostHTML(p);
-                    feedContainer.insertBefore(wrapper.firstChild, feedContainer.firstChild);
-                }
-            } else if (change.type === "modified" && existingCard) {
-                const likeCount = p.likes ? Object.keys(p.likes).length : 0;
-                const cmtCount = p.comments ? Object.keys(p.comments).length : 0;
-                const isLiked = !!(p.likes && currentUser && p.likes[currentUser.id]);
-
-                const lc = document.getElementById(`like-count-${p.id}`);
-                const cc = document.getElementById(`cmt-count-${p.id}`);
-                if (lc) lc.innerText = likeCount;
-                if (cc) cc.innerText = cmtCount;
-
-                const btn = document.getElementById(`like-btn-${p.id}`);
-                if (btn) btn.classList.toggle('liked', isLiked);
-
-                let cmtHtml = "";
-                if (p.comments) {
-                    Object.keys(p.comments).forEach(cid => {
-                        const c = p.comments[cid];
-                        cmtHtml += `<div class="comment-item"><span class="comment-user" data-uid="${c.uid}">${c.name}:</span> ${c.text}${currentUser && c.uid === currentUser.id ? `<div class="cmt-actions"><i class="fas fa-trash" data-pid="${p.id}" data-cid="${cid}"></i></div>` : ''}</div>`;
-                    });
-                }
-                const cl = document.getElementById(`comment-list-${p.id}`);
-                if (cl) cl.innerHTML = cmtHtml;
-            } else if (change.type === "removed" && existingCard) {
-                existingCard.remove();
+            if (change.type === "removed") {
+                map.delete(p.id);
+            } else {
+                map.set(p.id, p);
             }
         });
+
+        allPostsCache = Array.from(map.values()).sort((a, b) => b.timestamp - a.timestamp);
+        renderFeedList();
 
         if (snapshot.docs.length > 0 && !lastVisiblePost) {
             lastVisiblePost = snapshot.docs[snapshot.docs.length - 1];
@@ -681,18 +812,15 @@ const loadMorePosts = async () => {
     isFetchingPosts = true;
     const nextQuery = query(collection(dbApp, "posts"), orderBy("timestamp", "desc"), startAfter(lastVisiblePost), limit(POSTS_LIMIT));
     const snapshot = await getDocs(nextQuery);
-    const feedContainer = document.getElementById('feed-container');
 
     if (snapshot.docs.length > 0) {
+        const existingIds = new Set(allPostsCache.map(p => p.id));
         snapshot.docs.forEach(docSnap => {
             const p = docSnap.data();
             p.id = docSnap.id;
-            if (!document.getElementById(`post-card-${p.id}`)) {
-                const wrapper = document.createElement('div');
-                wrapper.innerHTML = generatePostHTML(p);
-                feedContainer.appendChild(wrapper.firstChild);
-            }
+            if (!existingIds.has(p.id)) allPostsCache.push(p);
         });
+        renderFeedList();
         lastVisiblePost = snapshot.docs[snapshot.docs.length - 1];
         if (snapshot.docs.length < POSTS_LIMIT) document.getElementById('load-more-container').classList.add('hidden');
     } else {
@@ -702,7 +830,7 @@ const loadMorePosts = async () => {
     isFetchingPosts = false;
 };
 
-// Chat Engine Room
+// Chat Engine Room (Clean listener + Clickable links)
 const openInbox = (user) => {
     toggleLoader(true);
     activeChatPartner = user;
@@ -712,16 +840,28 @@ const openInbox = (user) => {
     document.getElementById('pName').innerText = user.username;
     document.getElementById('pPic').src = user.profilePic || defaultPic;
 
+    if (currentChatRef) {
+        off(currentChatRef);
+        currentChatRef = null;
+    }
+
     const ids = [currentUser.id, user.id].sort();
     currentChatId = ids[0] + '_' + ids[1];
-    onValue(ref(dbChat, 'chats/' + currentChatId), (snap) => {
+    currentChatRef = ref(dbChat, 'chats/' + currentChatId);
+
+    onValue(currentChatRef, (snap) => {
         const box = document.getElementById('chat-box');
-        box.innerHTML = "";
+        const frag = document.createDocumentFragment();
         snap.forEach(c => {
             const m = c.val();
             const isSent = m.sender === currentUser.id;
-            box.innerHTML += `<div class="message-wrapper ${isSent ? 'sent' : 'received'}"><div class="message-bubble ${isSent ? 'sent' : 'received'}">${m.text}</div></div>`;
+            const wrap = document.createElement('div');
+            wrap.className = `message-wrapper ${isSent ? 'sent' : 'received'}`;
+            wrap.innerHTML = `<div class="message-bubble ${isSent ? 'sent' : 'received'}">${linkifyMessageText(m.text || "")}</div>`;
+            frag.appendChild(wrap);
         });
+        box.innerHTML = "";
+        box.appendChild(frag);
         box.scrollTop = box.scrollHeight;
         toggleLoader(false);
     });
@@ -731,8 +871,9 @@ const openInbox = (user) => {
 
 const sendMessage = async () => {
     const input = document.getElementById('messageInput');
-    if (!input.value.trim()) return;
-    await push(ref(dbChat, 'chats/' + currentChatId), { sender: currentUser.id, text: input.value, timestamp: Date.now() });
+    const text = input.value.trim();
+    if (!text || !currentChatId) return;
+    await push(ref(dbChat, 'chats/' + currentChatId), { sender: currentUser.id, text, timestamp: Date.now() });
     input.value = "";
 };
 
@@ -782,7 +923,7 @@ function updateThemeButton(theme) {
 // Global Event Delegation
 document.addEventListener('click', async (e) => {
     const shareBtn = e.target.closest('.share-link-btn');
-    if (shareBtn) {
+    if (shareBtn && shareBtn.id !== 'copyProfileLinkBtn') {
         const pid = shareBtn.getAttribute('data-pid');
         if (pid) copyPostLink(pid);
         return;
@@ -808,6 +949,8 @@ document.addEventListener('click', async (e) => {
         const pid = e.target.getAttribute('data-pid');
         if (pid && confirm("Delete this post?")) {
             await deleteDoc(doc(dbApp, "posts", pid));
+            allPostsCache = allPostsCache.filter(p => p.id !== pid);
+            allVideosCache = allVideosCache.filter(v => v.id !== pid);
             const el = document.getElementById(`post-card-${pid}`);
             if (el) el.remove();
         }
@@ -835,6 +978,7 @@ window.addEventListener('popstate', () => {
     const videosPage = document.getElementById('videos-page');
 
     if (!inboxPage.classList.contains('hidden')) {
+        if (currentChatRef) { off(currentChatRef); currentChatRef = null; }
         inboxPage.classList.add('hidden');
         activeChatPartner = null;
         window.history.pushState({ page: 'home' }, 'Home');
@@ -866,6 +1010,20 @@ document.getElementById('myPic').addEventListener('click', () => currentUser && 
 document.getElementById('postMyPic').addEventListener('click', () => currentUser && visitProfile(currentUser.id));
 document.getElementById('feedHomeLink').addEventListener('click', showNewsfeed);
 document.getElementById('videosTabLink').addEventListener('click', showVideosPage);
+
+document.getElementById('feedSortLatestBtn').addEventListener('click', () => {
+    feedSortMode = 'latest';
+    document.getElementById('feedSortLatestBtn').classList.add('active');
+    document.getElementById('feedSortForYouBtn').classList.remove('active');
+    renderFeedList();
+});
+document.getElementById('feedSortForYouBtn').addEventListener('click', () => {
+    feedSortMode = 'foryou';
+    document.getElementById('feedSortForYouBtn').classList.add('active');
+    document.getElementById('feedSortLatestBtn').classList.remove('active');
+    renderFeedList();
+});
+
 document.getElementById('videoSortLatestBtn').addEventListener('click', () => {
     videoSortMode = 'latest';
     document.getElementById('videoSortLatestBtn').classList.add('active');
@@ -878,6 +1036,11 @@ document.getElementById('videoSortForYouBtn').addEventListener('click', () => {
     document.getElementById('videoSortLatestBtn').classList.remove('active');
     renderVideosFeed();
 });
+
+document.getElementById('copyProfileLinkBtn').addEventListener('click', () => {
+    if (currentProfileUid) copyTextToClipboard(getProfileUrl(currentProfileUid), "Profile link");
+});
+
 document.getElementById('guestOpenLoginBtn').addEventListener('click', () => {
     document.getElementById('guest-post-viewer').classList.add('hidden');
     document.getElementById('auth-container').style.display = 'flex';
@@ -887,8 +1050,16 @@ document.getElementById('theme-toggle-btn').addEventListener('click', toggleThem
 document.getElementById('loadMoreBtn').addEventListener('click', loadMorePosts);
 document.getElementById('chat-toggle-btn').addEventListener('click', () => { document.getElementById('users-page').classList.remove('hidden'); window.history.pushState({ page: 'users' }, 'Users'); });
 document.getElementById('chatListCloseBtn').addEventListener('click', () => { document.getElementById('users-page').classList.add('hidden'); window.history.back(); });
-document.getElementById('inboxCloseBtn').addEventListener('click', () => { document.getElementById('inbox-page').classList.add('hidden'); activeChatPartner = null; window.history.back(); });
+document.getElementById('inboxCloseBtn').addEventListener('click', () => {
+    if (currentChatRef) { off(currentChatRef); currentChatRef = null; }
+    document.getElementById('inbox-page').classList.add('hidden');
+    activeChatPartner = null;
+    window.history.back();
+});
 document.getElementById('sendMessageBtn').addEventListener('click', sendMessage);
+document.getElementById('messageInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') sendMessage();
+});
 document.getElementById('fileInput').addEventListener('change', uploadPhoto);
 document.getElementById('edit-name-icon').addEventListener('click', changeName);
 document.getElementById('pPic').addEventListener('click', () => { if (activeChatPartner) visitProfile(activeChatPartner.id); });
@@ -899,6 +1070,7 @@ const savedTheme = localStorage.getItem('theme') || 'dark';
 document.documentElement.setAttribute('data-theme', savedTheme);
 
 const sharedPostId = getSharedPostIdFromUrl();
+const sharedProfileId = getProfileIdFromUrl();
 
 if (sharedPostId && !currentUser) {
     openGuestSharedPost(sharedPostId);
@@ -912,7 +1084,9 @@ if (sharedPostId && !currentUser) {
     fetchInitialPosts();
     startVideosFeedListener();
 
-    if (sharedPostId) {
+    if (sharedProfileId) {
+        setTimeout(() => visitProfile(sharedProfileId), 400);
+    } else if (sharedPostId) {
         setTimeout(() => {
             const card = document.getElementById(`post-card-${sharedPostId}`);
             if (card) card.scrollIntoView({ behavior: 'smooth' });
@@ -923,28 +1097,18 @@ if (sharedPostId && !currentUser) {
 
     onSnapshot(collection(dbAuth, "users"), (snap) => {
         const list = document.getElementById('users-list');
-        list.innerHTML = "";
+        const frag = document.createDocumentFragment();
         snap.forEach(c => {
             const u = c.data();
             if (u.id !== currentUser.id) {
                 const div = document.createElement('div');
                 div.className = 'chat-item';
-                div.innerHTML = `<img src="${u.profilePic || defaultPic}"><div><h4>${u.username}</h4><small>Tap to chat</small></div>`;
+                div.innerHTML = `<img src="${u.profilePic || defaultPic}"><div><h4>${escapeHtml(u.username)}</h4><small>Tap to chat</small></div>`;
                 div.onclick = () => openInbox(u);
-                list.appendChild(div);
-
-                const ids = [currentUser.id, u.id].sort();
-                const chatRoomId = ids[0] + '_' + ids[1];
-                if (!globalChatListeners[chatRoomId]) {
-                    let lastMsgTime = Date.now();
-                    globalChatListeners[chatRoomId] = onValue(ref(dbChat, 'chats/' + chatRoomId), (chatSnap) => {
-                        chatSnap.forEach(msgNode => {
-                            const m = msgNode.val();
-                            if (m.timestamp > lastMsgTime) { lastMsgTime = m.timestamp; }
-                        });
-                    });
-                }
+                frag.appendChild(div);
             }
         });
+        list.innerHTML = "";
+        list.appendChild(frag);
     });
 }
