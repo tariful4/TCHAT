@@ -13,7 +13,7 @@
 
     <title>TCHAT</title>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=2.1.0">
+    <link rel="stylesheet" href="style.css?v=2.1.1">
 </head>
 <body>
 
@@ -82,6 +82,12 @@
                 </div>
                 <div id="uploadStatusText" class="upload-status hidden"></div>
             </div>
+
+            <div class="videos-toolbar">
+                <button type="button" id="feedSortLatestBtn" class="video-filter-btn active">Newest First</button>
+                <button type="button" id="feedSortForYouBtn" class="video-filter-btn">Related For You</button>
+            </div>
+
             <div id="feed-container"></div>
             <div id="load-more-container" class="load-more-container hidden">
                 <button class="load-more-btn" id="loadMoreBtn">Load More</button>
@@ -100,6 +106,9 @@
             <div class="header">
                 <i class="fas fa-arrow-left" id="profileBackBtn" style="cursor:pointer;"></i>
                 <h2 style="margin-left: 15px; flex: 1;">Profile</h2>
+                <button type="button" id="copyProfileLinkBtn" class="share-link-btn">
+                    <i class="fas fa-copy"></i> Copy Link
+                </button>
             </div>
             <div class="profile-container">
                 <div class="profile-pic-wrapper">
@@ -113,6 +122,7 @@
                     <h3 id="profName" style="font-size: 22px;">Name</h3>
                     <i id="edit-name-icon" class="fas fa-pen" style="margin-left: 10px; color:#8c442c; cursor:pointer;"></i>
                 </div>
+                <small id="profLinkPreview" class="profile-link-preview"></small>
 
                 <div id="profile-actions-area">
                     <button id="msg-btn-prof">Message</button>
@@ -158,6 +168,6 @@
         </div>
     </div>
 
-    <script type="module" src="script.js?v=2.1.0"></script>
+    <script type="module" src="script.js?v=2.1.1"></script>
 </body>
 </html>
